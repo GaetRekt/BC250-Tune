@@ -40,6 +40,22 @@ The script's messages are in French; the documentation exists in both languages.
 | Safe profile at boot if a test did not finish | | Reboot the machine by itself (it may only power it off if a temperature stays above its stop limit) |
 | Flat refusal on anything that is not a BC-250, boot services included (`rollback` puts the files back there, without touching the hardware) | | `pacman -Syu`, downloads, unverified third-party code |
 
+## What it looks like
+
+`check` reads the state of the board; `plan` says what each stage would change and why it is possible
+or blocked. Neither command modifies the machine. The program's messages are in French.
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="../media/check.png" alt="Excerpt of bc250-tune check: board, kernel, services, governor, sensors"><br><sub><b><code>check</code></b> — the state of the board, an excerpt</sub></td>
+    <td width="50%" valign="top"><img src="../media/plan.png" alt="Excerpt of bc250-tune plan: applied, possible and blocked stages, with their limits"><br><sub><b><code>plan</code></b> — the stages, an excerpt</sub></td>
+  </tr>
+</table>
+
+These outputs of version 0.3.0 come from a board that is already modified (MeiMeiDXEv3 BIOS, 8 cores,
+more than 24 active CUs), which is why the `gpu` stage is blocked there. They are not settings to
+copy.
+
 ## Installation
 
 The script runs as root and installs services, so it must live in a root-owned directory: it
@@ -207,7 +223,7 @@ without them, the stage concerned is refused with a message and the rest works.
 - [docs/MESURES.en.md](../docs/MESURES.en.md): what was done and measured on one board.
 - [docs/EMULATEURS.en.md](../docs/EMULATEURS.en.md): per-emulator settings.
 - [docs/PROJETS.en.md](../docs/PROJETS.en.md): community projects reviewed and their verdicts.
-- [CHANGELOG.md](../CHANGELOG.md): the version history, in French and English.
+- [CHANGELOG.en.md](../CHANGELOG.en.md): the version history, also in [French](../CHANGELOG.md).
 
 ## Tests
 

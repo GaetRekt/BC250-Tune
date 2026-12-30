@@ -1890,9 +1890,9 @@ cmd_check() {
     have_vrm || say "  => sans bc250_vrm, les étages gpu, cpu et cores sont refusés."
     say ""
     say "Étages appliqués :"
-    local any=0
+    local any=0 params
     for s in "${STAGES[@]}"; do
-        stage_applied "$s" && { say "  $s ($(sed -n 's/^params=//p' "$(stage_dir "$s")/applied"))"; any=1; }
+        stage_applied "$s" && { params="$(sed -n 's/^params=//p' "$(stage_dir "$s")/applied")"; say "  $s${params:+ ($params)}"; any=1; }
     done
     ((any)) || say "  aucun"
     for s in "${STAGES[@]}"; do

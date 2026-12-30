@@ -38,6 +38,21 @@ l'initramfs fonctionne sur d'autres distributions basées sur systemd.
 | Profil sûr au démarrage si un essai n'a pas fini | | Redémarrer la machine tout seul (elle peut seulement l'éteindre si une température reste au-dessus de sa limite d'arrêt) |
 | Refus net sur toute autre carte qu'une BC-250, services de démarrage compris (`rollback` y remet les fichiers, sans toucher au matériel) | | `pacman -Syu`, téléchargement, code tiers non vérifié |
 
+## À quoi ça ressemble
+
+`check` lit l'état de la carte, `plan` dit ce que chaque étage changerait et pourquoi il est
+possible ou bloqué. Aucune des deux commandes ne modifie la machine.
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src="media/check.png" alt="Extrait de bc250-tune check : carte, noyau, services, gouverneur, capteurs"><br><sub><b><code>check</code></b> — l'état de la carte, un extrait</sub></td>
+    <td width="50%" valign="top"><img src="media/plan.png" alt="Extrait de bc250-tune plan : étages appliqués, possibles et bloqués, avec leurs limites"><br><sub><b><code>plan</code></b> — les étages, un extrait</sub></td>
+  </tr>
+</table>
+
+Ces sorties de la version 0.3.0 viennent d'une carte déjà modifiée (BIOS MeiMeiDXEv3, 8 cœurs, plus
+de 24 CU actifs) : c'est pourquoi l'étage `gpu` y est bloqué. Ce ne sont pas des réglages à recopier.
+
 ## Installation
 
 Le script tourne en root et installe des services. Il doit donc vivre dans un dossier qui
@@ -214,7 +229,7 @@ part ; sans eux, l'étage concerné est refusé avec un message et le reste fonc
 - [docs/MESURES.md](docs/MESURES.md) : ce qui a été fait et mesuré sur une carte.
 - [docs/EMULATEURS.md](docs/EMULATEURS.md) : réglages par émulateur.
 - [docs/PROJETS.md](docs/PROJETS.md) : les projets communautaires étudiés et leurs verdicts.
-- [CHANGELOG.md](CHANGELOG.md) : le journal des versions, en français et en anglais.
+- [CHANGELOG.md](CHANGELOG.md) : le journal des versions, aussi en [anglais](CHANGELOG.en.md).
 
 ## Essais
 
