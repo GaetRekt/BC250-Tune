@@ -1,0 +1,2686 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# bc250-tune — réglage prudent de la carte AMD BC-250 (APU « Oberon », GPU Cyan Skillfish)
+#
+# Principes :
+#   * rien ne change sans confirmation explicite (« oui ») ou --yes ;
+#   * un étage à la fois, chaque fichier touché est sauvegardé, retour arrière par étage ;
+#   * refus net sur toute machine qui n'est pas une BC-250 ;
+#   * aucune action sur le BIOS ni sur la flash SPI : c'est documenté, jamais automatisé ;
+#   * les essais de stabilité s'arrêtent seuls au premier dépassement de limite.
+#
+# Voir README.md et docs/ETAGES.md.
+
+set -uo pipefail
+shopt -s nullglob
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+HERE="$(dirname -- "$SELF")"
+LIBDIR="${BC250_TUNE_LIB:-$HERE/lib}"
+SHAREDIR="${BC250_TUNE_SHARE:-$HERE}"
+ROOT="${BC250_TUNE_ROOT:-}"
+TEST="${BC250_TUNE_TEST:-0}"
+export BC250_TUNE_ROOT="$ROOT" BC250_TUNE_TEST="$TEST"
+
+if [[ -n $ROOT && $TEST != 1 ]]; then
+    printf 'bc250-tune : BC250_TUNE_ROOT est réservé aux essais (BC250_TUNE_TEST=1)\n' >&2
+    exit 2
+fi
+# Le mode d'essai remplace les commandes par un journal : sans faux système de fichiers, il
+# écrirait dans le vrai /etc sans aucun des contrôles du mode normal.
+if [[ $TEST == 1 && -z $ROOT ]]; then
+    printf 'bc250-tune : BC250_TUNE_TEST=1 exige BC250_TUNE_ROOT (faux système de fichiers)\n' >&2
+    exit 2
+fi
+
+VERSION="$(cat "$SHAREDIR/VERSION" 2>/dev/null || echo inconnue)"
+STATE="$ROOT/var/lib/bc250-tune"
+LOGFILE="$ROOT/var/log/bc250-tune.log"
+RUNDIR="$ROOT/run/bc250-tune"
+GOV_UNIT="cyan-skillfish-governor-smu.service"
+GOV_CONF_REL="/etc/cyan-skillfish-governor-smu/config.toml"
+SMUOC_UNIT="bc250-smu-oc.service"
+SCX_UNIT="scx_loader.service"
+CPU_CONF_REL="/etc/bc250-tune/cpu.conf"
+AMDSETUP_REL="/sys/firmware/efi/efivars/AmdSetup-3a997502-647a-4c82-998e-52ef9486a247"
+
+STAGES=(guard sensors fan acpi smu-order scx-gaming shader-cache kyty-mem gpu govcurve cpu cores vram)
+RISKY_STAGES=(gpu govcurve cpu cores)
+FAN_UNIT="bc250-tune-fan.service"
+# Autres pilotes du ventilateur : un seul à la fois.
+OTHER_FAN_UNITS=(bc250-fan.service fancontrol.service)
+# Courbe du ventilateur : max(GPU edge, CPU Tctl) en °C -> PWM (0-255). Jamais sous FAN_PWM_MIN,
+# 100 % dès FAN_FULL_C, 100 % aussi dès qu'une température ne se lit plus.
+FAN_PWM_MIN=110
+FAN_FULL_C=80
+
+# Empreintes des tables ACPI de e-tho/bc250-acpi-fix v1.1.1 embarquées (third_party/).
+declare -A ACPI_SHA=(
+    [SSDT-CPU]=55f5872d907b21a180d6a974e5097192893a7de75491fc1a486b939745594a87
+    [SSDT-PST]=87e4ddf81358bf93f9d87173db5231b3be54246a0e4bf2f015758932168a3c54
+    [SSDT-STUBS]=d238f5448536741129a7a4bc019bb9460031b95689e63276c0b36d7669457111
+)
+
+KLOG_RE='ring [^ ]* ?timeout|ring .*timeout|GPU reset|gpu reset|page fault|VM_L2_PROTECTION_FAULT|mce:|Hardware Error|Machine check|AER:|nvme.*timeout|soft lockup|hard LOCKUP'
+
+ASSUME_YES=0
+LOG_ENABLED=0
+BOOT_CONTEXT=0
+ROLLBACK_CASCADE=0
+
+# Un essai ne valide un étage (et donc sa réapplication au démarrage) qu'à partir de cette durée.
+VALID_MIN_CYCLES=3
+VALID_MIN_LOAD_S=240
+if [[ $TEST == 1 && ${BC250_TUNE_TEST_VALID_MIN:-} =~ ^([0-9]+):([0-9]+)$ ]]; then
+    VALID_MIN_CYCLES=${BASH_REMATCH[1]}
+    VALID_MIN_LOAD_S=${BASH_REMATCH[2]}
+fi
+# Un essai du GPU ne prouve quelque chose que si le GPU a travaillé au plafond de la courbe : au
+# moins cette part des lectures de charge, avec cette puissance au VRM et cette fréquence. FurMark
+# tire 69 W à 1500 MHz et environ 110 W à 2100 MHz (docs/MESURES.md). gpu_busy_percent n'est pas
+# juste avec tous les noyaux de cette carte.
+GPU_BUSY_MIN_W=50
+GPU_BUSY_MIN_MHZ_PCT=98
+GPU_BUSY_MIN_SHARE=50
+# Lectures ratées de suite qui font d'un capteur présent un capteur perdu (arrêt).
+SENSOR_FAIL_MAX=3
+# Température au-dessus de sa limite d'arrêt sans interruption : la surveillance éteint la machine
+# après ce délai. Plus court pour le GPU quand le gouverneur est arrêté ou refuse la plage réduite.
+GUARD_HOT_DEAF_MS=10000
+GUARD_HOT_MS=60000
+if [[ $TEST == 1 && ${BC250_TUNE_TEST_HOT_MS:-} =~ ^([0-9]+):([0-9]+)$ ]]; then
+    GUARD_HOT_DEAF_MS=${BASH_REMATCH[1]}
+    GUARD_HOT_MS=${BASH_REMATCH[2]}
+fi
+
+# ---------------------------------------------------------------------------
+# Outils de base
+# ---------------------------------------------------------------------------
+
+p() { printf '%s%s' "$ROOT" "$1"; }
+say() { printf '%s\n' "$*"; }
+warn() { printf 'attention : %s\n' "$*" >&2; }
+
+log() {
+    [[ $LOG_ENABLED == 1 ]] || return 0
+    mkdir -p -- "$(dirname -- "$LOGFILE")" 2>/dev/null || return 0
+    printf '%s %s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$1" "${*:2}" >>"$LOGFILE" 2>/dev/null || true
+}
+
+die() {
+    local code=$1
+    shift
+    printf 'bc250-tune : %s\n' "$*" >&2
+    log erreur "$*"
+    exit "$code"
+}
+
+# Entier sans zéro devant et de taille bornée : bash lirait 085 comme de l'octal, et le calcul en
+# erreur vaudrait « pas de dépassement ».
+is_int() { [[ ${1:-} =~ ^-?(0|[1-9][0-9]{0,17})$ ]]; }
+
+read_val() {
+    local v=""
+    [[ -n ${1:-} && -r $1 ]] || return 1
+    IFS= read -r v 2>/dev/null <"$1" || [[ -n $v ]] || return 1
+    is_int "$v" || return 1
+    printf '%s' "$v"
+}
+
+read_text() {
+    local v=""
+    [[ -r $1 ]] || return 1
+    IFS= read -r v 2>/dev/null <"$1" || [[ -n $v ]] || return 1
+    printf '%s' "$v"
+}
+
+milli() {
+    local v=$1 sign=""
+    if ((v < 0)); then sign="-"; v=$((-v)); fi
+    printf '%s%d.%d' "$sign" $((v / 1000)) $(((v % 1000) / 100))
+}
+
+# Les commandes qui agissent sur le système passent par ici ; en mode d'essai elles
+# sont seulement journalisées dans $ROOT/commands.log.
+run() {
+    if [[ $TEST == 1 ]]; then
+        printf '%s\n' "$*" >>"$ROOT/commands.log"
+        return 0
+    fi
+    "$@"
+}
+
+has_cmd() {
+    if [[ $TEST == 1 ]]; then
+        [[ -e $ROOT/fake-bin/$1 ]]
+        return
+    fi
+    command -v -- "$1" >/dev/null 2>&1
+}
+
+has_module() {
+    if [[ $TEST == 1 ]]; then
+        [[ -e $ROOT/fake-modules/$1 ]]
+        return
+    fi
+    modinfo -n -- "$1" >/dev/null 2>&1
+}
+
+py() {
+    local mod=$1
+    shift
+    python3 -I "$LIBDIR/$mod" "$@"
+}
+
+confirm() {
+    if [[ $ASSUME_YES == 1 ]]; then
+        log confirmation "automatique : $1"
+        return 0
+    fi
+    printf '\n%s\n' "$1" >&2
+    printf 'Tapez « oui » pour continuer, autre chose pour annuler : ' >&2
+    local answer=""
+    IFS= read -r answer || true
+    if [[ $answer == oui || $answer == yes ]]; then
+        log confirmation "$1"
+        return 0
+    fi
+    say "Annulé : rien n'a été changé."
+    return 1
+}
+
+require_root() {
+    [[ $TEST == 1 ]] && return 0
+    [[ $EUID -eq 0 ]] || die 4 "cette commande demande les droits root (sudo)."
+}
+
+cmdline_has() {
+    local line
+    line="$(read_text "$(p /proc/cmdline)" || true)"
+    [[ " $line " == *" $1 "* || " $line " == *" $1="* ]]
+}
+
+# Valeur du dernier « clé=valeur » de la ligne de commande du noyau (vide si absent).
+cmdline_value() {
+    local line w v="" words=()
+    line="$(read_text "$(p /proc/cmdline)" || true)"
+    read -ra words <<<"$line"
+    for w in "${words[@]}"; do
+        [[ $w == "$1="* ]] && v="${w#"$1="}"
+    done
+    printf '%s' "$v"
+}
+
+# Noms des états de repos que cpuidle publie pour le fil 0 (vide sans cpuidle).
+idle_state_names() {
+    local f n names=()
+    for f in "$(p /sys/devices/system/cpu/cpu0/cpuidle)"/state*/name; do
+        n="$(read_text "$f")" && names+=("$n")
+    done
+    printf '%s' "${names[*]}"
+}
+
+# ---------------------------------------------------------------------------
+# systemd
+# ---------------------------------------------------------------------------
+
+unit_file_exists() {
+    [[ -e $(p "/etc/systemd/system/$1") || -e $(p "/usr/lib/systemd/system/$1") ]]
+}
+
+unit_is_active() {
+    if [[ $TEST == 1 ]]; then
+        [[ -e $ROOT/fake-units/$1.active ]]
+        return
+    fi
+    systemctl is-active --quiet -- "$1" 2>/dev/null
+}
+
+unit_is_enabled() {
+    if [[ $TEST == 1 ]]; then
+        [[ -e $ROOT/fake-units/$1.enabled ]]
+        return
+    fi
+    systemctl is-enabled --quiet -- "$1" 2>/dev/null
+}
+
+unit_is_failed() {
+    if [[ $TEST == 1 ]]; then
+        [[ -e $ROOT/fake-units/$1.failed ]]
+        return
+    fi
+    systemctl is-failed --quiet -- "$1" 2>/dev/null
+}
+
+sysd() {
+    local verb=$1
+    shift
+    if [[ $TEST == 1 ]]; then
+        printf 'systemctl %s %s\n' "$verb" "$*" >>"$ROOT/commands.log"
+        local now=0 u
+        [[ " $* " == *" --now "* ]] && now=1
+        mkdir -p -- "$ROOT/fake-units"
+        for u in "$@"; do
+            [[ $u == --* ]] && continue
+            case $verb in
+            enable)
+                : >"$ROOT/fake-units/$u.enabled"
+                ((now)) && : >"$ROOT/fake-units/$u.active"
+                ;;
+            disable)
+                rm -f -- "$ROOT/fake-units/$u.enabled"
+                ((now)) && rm -f -- "$ROOT/fake-units/$u.active"
+                ;;
+            start | restart)
+                # Faux service qui s'arrête sur sa configuration (gouverneur qui refuse une courbe).
+                if [[ -e $ROOT/fake-units/$u.refuse ]]; then
+                    rm -f -- "$ROOT/fake-units/$u.active"
+                else
+                    : >"$ROOT/fake-units/$u.active"
+                fi
+                ;;
+            stop) rm -f -- "$ROOT/fake-units/$u.active" ;;
+            esac
+        done
+        return 0
+    fi
+    systemctl "$verb" "$@"
+}
+
+# Renvoie 1 si le gouverneur est arrêté, ne répond pas ou refuse. Délai court : la surveillance
+# attend ce retour.
+gov_set_range() {
+    unit_is_active "$GOV_UNIT" || return 1
+    if [[ $TEST == 1 && -e $ROOT/fake-units/$GOV_UNIT.deaf ]]; then return 1; fi
+    if run busctl --timeout=5 call com.cyanskillfish.Governor /com/cyanskillfish/Governor \
+        com.cyanskillfish.Governor.PerformanceMode SetRange uu "$1" "$2" >/dev/null 2>&1; then
+        return 0
+    fi
+    warn "le gouverneur n'a pas accepté la plage $1-$2 MHz par D-Bus"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Identification de la carte
+# ---------------------------------------------------------------------------
+
+has_bc250_gpu() {
+    local d vendor device
+    for d in "$(p /sys/bus/pci/devices)"/*; do
+        vendor="$(read_text "$d/vendor" || true)"
+        device="$(read_text "$d/device" || true)"
+        [[ $vendor == 0x1002 && $device == 0x13fe ]] && return 0
+    done
+    return 1
+}
+
+is_bc250() {
+    local board product
+    board="$(read_text "$(p /sys/class/dmi/id/board_name)" || true)"
+    product="$(read_text "$(p /sys/class/dmi/id/product_name)" || true)"
+    [[ $board == *BC-250* || $product == *BC-250* ]] || return 1
+    has_bc250_gpu
+}
+
+require_bc250() {
+    is_bc250 && return 0
+    die 3 "cette machine n'est pas reconnue comme une AMD BC-250 (carte « BC-250 » dans la DMI et GPU 1002:13fe attendus). Refus : les réglages de ce script n'ont de sens que sur cette carte."
+}
+
+# Octets de données d'une variable EFI (après les 4 octets d'attributs de efivarfs), séparés par
+# des espaces ; rien si elle est absente.
+efivar_bytes() {
+    local f
+    for f in "$(p /sys/firmware/efi/efivars)/$1"-*; do
+        od -An -tu1 -j4 -- "$f" 2>/dev/null | tr -s ' \n' ' ' | sed 's/^ //; s/ $//'
+        return 0
+    done
+    return 1
+}
+
+efivar_nonzero() {
+    local v
+    v="$(efivar_bytes "$1")" || return 1
+    [[ $v =~ [1-9] ]]
+}
+
+# BIOS P3.00 modifié par les pilotes DXE de RescueMei (BC250-DXEv3-BIOSMOD) : ses réglages vivent
+# dans des variables EFI MeiMeiDXEv3*.
+meimei_bios() {
+    local f
+    for f in "$(p /sys/firmware/efi/efivars)"/MeiMeiDXEv3*-*; do return 0; done
+    return 1
+}
+
+# Raison de croire que plus de 24 CU sont actifs (vide sinon). À 40 CU, le GPU tire environ 181 W et
+# atteint 96 °C dès 2000 MHz (MastaG) : aucun plafond au-dessus de 2000 MHz dans ce cas.
+extra_cu_reason() {
+    local v f line simd dev
+    if v="$(read_val "$(p /sys/module/amdgpu/parameters/bc250_cc_write_mode)")" && ((v != 0)); then
+        printf 'amdgpu.bc250_cc_write_mode=%s' "$v"
+        return 0
+    fi
+    v="$(read_text "$(p /sys/module/amdgpu/parameters/bc250_cc_wgp_mask)" || true)"
+    if [[ -n $v && $v != "(null)" ]]; then
+        printf 'amdgpu.bc250_cc_wgp_mask=%s' "$v"
+        return 0
+    fi
+    # BIOS MeiMeiDXEv3 : 0 = CU d'usine, 1 = tous (40), 2 = choix personnalisé. Toute valeur non
+    # nulle compte comme un déblocage (données après les 4 octets d'attributs de efivarfs).
+    if efivar_nonzero MeiMeiDXEv3CuVar; then
+        printf 'variable EFI MeiMeiDXEv3CuVar = %s' "$(efivar_bytes MeiMeiDXEv3CuVar)"
+        return 0
+    fi
+    for f in "$(p /sys/class/kfd/kfd/topology/nodes)"/*/properties; do
+        simd="" dev=""
+        while IFS=' ' read -r line v; do
+            case $line in simd_count) simd=$v ;; device_id) dev=$v ;; esac
+        done <"$f"
+        # 0x13fe = 5118 ; deux SIMD par CU sur RDNA : 24 CU = 48 SIMD
+        if [[ $dev == 5118 ]] && is_int "$simd" && ((simd > 48)); then
+            printf '%d CU vus par KFD' $((simd / 2))
+            return 0
+        fi
+    done
+    return 1
+}
+
+mastag_kernel() {
+    [[ -e $(p /sys/module/amdgpu/parameters/cs_eight_core_map) || -e $(p /sys/module/amdgpu/parameters/bc250_cc_write_mode) ]]
+}
+
+# Noyaux installés autres que celui de MastaG (entrées de secours du chargeur d'amorçage).
+fallback_kernels() {
+    local d n
+    for d in "$(p /usr/lib/modules)"/*/; do
+        n=${d%/}
+        n=${n##*/}
+        [[ -e $d/vmlinuz && $n != *bc250* ]] && printf '%s\n' "$n"
+    done
+    return 0
+}
+
+# [bc250-cachyos] avant un dépôt CachyOS dans pacman.conf : ses paquets (Mesa patchée comprise)
+# passeraient devant ceux de CachyOS à la prochaine mise à jour.
+mastag_repo_first() {
+    local f
+    f="$(p /etc/pacman.conf)"
+    [[ -r $f ]] || return 1
+    awk '/^[[:space:]]*\[bc250-cachyos\]/ {b = NR} /^[[:space:]]*\[cachyos[^]]*\]/ {c = NR}
+        END {exit !(b && c && b < c)}' "$f"
+}
+
+# Sortie PWM du ventilateur : hwmon du pilote nct6687 (nommé nct6686 ou nct6687 selon la puce).
+# Le pilote nct6683 du noyau ne sait que lire : il ne compte pas.
+fan_hwmon() {
+    local ch=$1 d name
+    for d in "$(p /sys/class/hwmon)"/hwmon*; do
+        name="$(read_text "$d/name" || true)"
+        case $name in nct6686 | nct6687) ;; *) continue ;; esac
+        [[ -e $d/pwm$ch && -e $d/pwm${ch}_enable ]] || continue
+        printf '%s' "$d"
+        return 0
+    done
+    return 1
+}
+
+count_cpulist() {
+    local list=$1 total=0 part a b
+    local -a parts
+    IFS=, read -ra parts <<<"$list"
+    for part in "${parts[@]}"; do
+        [[ -z $part ]] && continue
+        if [[ $part == *-* ]]; then
+            a=${part%-*}
+            b=${part#*-}
+            is_int "$a" && is_int "$b" && total=$((total + b - a + 1))
+        elif is_int "$part"; then
+            total=$((total + 1))
+        fi
+    done
+    printf '%s' "$total"
+}
+
+online_threads() {
+    local list
+    list="$(read_text "$(p /sys/devices/system/cpu/online)" || true)"
+    count_cpulist "$list"
+}
+
+dcbtc_state() {
+    local f b
+    f="$(p "$AMDSETUP_REL")"
+    [[ -r $f ]] || { printf 'illisible'; return 0; }
+    b="$(od -An -tu1 -j $((4 + 0x6f6)) -N3 -- "$f" 2>/dev/null | tr -s ' ' | sed 's/^ //')"
+    local -a v
+    read -ra v <<<"$b"
+    if ((${#v[@]} < 3)); then
+        printf 'illisible'
+    elif ((v[0] == 15)); then
+        printf 'auto'
+    elif ((v[0] == 1)); then
+        printf 'activé à %d mV' $(((v[2] << 8) | v[1]))
+    else
+        printf 'valeur %d' "${v[0]}"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Limites
+# ---------------------------------------------------------------------------
+
+# Valeurs par défaut = valeurs les plus permissives que le script accepte.
+declare -A LIM=(
+    [gpu_edge_warn_c]=80 [gpu_edge_stop_c]=85
+    [cpu_tctl_warn_c]=85 [cpu_tctl_stop_c]=90
+    [nvme_stop_c]=80 [vrm_stop_c]=100 [vrm_margin_c]=10
+    [vin_warn_mv]=11600 [vin_stop_mv]=11400 [vin_drop_warn_mv]=400
+    [vrm_curr_stop_pct]=85 [power_stop_w]=230
+    [gpu_vdd_stop_mv]=1075 [cpu_vdd_stop_mv]=1250
+    [gpu_mhz_max]=2200 [cpu_mhz_max]=3800
+    [fan_min_rpm]=0
+)
+# « max » : la configuration ne peut que baisser la valeur ; « min » : que la monter.
+declare -A LIM_DIR=(
+    [gpu_edge_warn_c]=max [gpu_edge_stop_c]=max
+    [cpu_tctl_warn_c]=max [cpu_tctl_stop_c]=max
+    [nvme_stop_c]=max [vrm_stop_c]=max [vrm_margin_c]=min
+    [vin_warn_mv]=min [vin_stop_mv]=min [vin_drop_warn_mv]=max
+    [vrm_curr_stop_pct]=max [power_stop_w]=max
+    [gpu_vdd_stop_mv]=max [cpu_vdd_stop_mv]=max
+    [gpu_mhz_max]=max [cpu_mhz_max]=max
+    [fan_min_rpm]=min
+)
+
+load_limits() {
+    local file line key val n=0
+    file="$(p /etc/bc250-tune/limits.conf)"
+    [[ -r $file ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z $line ]] && continue
+        if [[ ! $line =~ ^([a-z0-9_]+)[[:space:]]*=[[:space:]]*(-?)([0-9]{1,9})$ ]]; then
+            warn "limits.conf ligne $n ignorée (format « clé = entier » attendu, 9 chiffres au plus)"
+            continue
+        fi
+        key=${BASH_REMATCH[1]}
+        val=$((${BASH_REMATCH[2]}10#${BASH_REMATCH[3]}))
+        if [[ -z ${LIM_DIR[$key]:-} ]]; then
+            warn "limits.conf ligne $n : clé inconnue « $key » ignorée"
+            continue
+        fi
+        if [[ ${LIM_DIR[$key]} == max ]] && ((val > LIM[$key])); then
+            warn "limits.conf : $key=$val refusé (au plus ${LIM[$key]}) ; une limite ne peut pas être assouplie"
+            continue
+        fi
+        if [[ ${LIM_DIR[$key]} == min ]] && ((val < LIM[$key])); then
+            warn "limits.conf : $key=$val refusé (au moins ${LIM[$key]}) ; une limite ne peut pas être assouplie"
+            continue
+        fi
+        LIM[$key]=$val
+    done <"$file"
+}
+
+# ---------------------------------------------------------------------------
+# Capteurs (repérés par nom et étiquette hwmon, jamais par numéro hwmonN)
+# ---------------------------------------------------------------------------
+
+declare -A SEN=()
+declare -A SLIM=()
+declare -A MAXV=()
+
+hw_pick() {
+    local key=$1 dir=$2 type=$3 label=$4 idx=$5 f lab
+    [[ -n ${SEN[$key]:-} ]] && return 0
+    for f in "$dir"/"$type"*_label; do
+        lab="$(read_text "$f" || true)"
+        if [[ $lab == "$label" && -e ${f%_label}_input ]]; then
+            SEN[$key]=${f%_label}_input
+            return 0
+        fi
+    done
+    [[ -e $dir/${type}${idx}_input ]] && SEN[$key]=$dir/${type}${idx}_input
+    return 0
+}
+
+hw_scan() {
+    local d name f
+    SEN=()
+    for d in "$(p /sys/class/hwmon)"/hwmon*; do
+        name="$(read_text "$d/name" || true)"
+        case $name in
+        amdgpu)
+            # Seulement le GPU de la BC-250 : une carte graphique ajoutée a aussi un hwmon amdgpu.
+            [[ "$(read_text "$d/device/vendor" || true)" == 0x1002 &&
+                "$(read_text "$d/device/device" || true)" == 0x13fe ]] || continue
+            hw_pick gpu_edge "$d" temp edge 1
+            hw_pick gpu_vdd "$d" in vddgfx 0
+            hw_pick gpu_freq "$d" freq sclk 1
+            if [[ -e $d/power1_average ]]; then
+                SEN[gpu_ppt]=$d/power1_average
+            elif [[ -e $d/power1_input ]]; then
+                SEN[gpu_ppt]=$d/power1_input
+            fi
+            ;;
+        k10temp) hw_pick cpu_tctl "$d" temp Tctl 1 ;;
+        nvme) hw_pick nvme "$d" temp Composite 1 ;;
+        bc250_vrm)
+            SEN[vrm_dir]=$d
+            for f in vin:in0 vrm_cpu_v:in1 vrm_gpu_v:in2 vrm_cpu_i:curr1 vrm_gpu_i:curr2 \
+                vrm_cpu_t:temp1 vrm_gpu_t:temp2 vrm_cpu_p:power1 vrm_gpu_p:power2; do
+                [[ -e $d/${f#*:}_input ]] && SEN[${f%%:*}]=$d/${f#*:}_input
+            done
+            ;;
+        nct6683 | nct6686 | nct6687)
+            [[ -e $d/fan2_input && -z ${SEN[fan]:-} ]] && SEN[fan]=$d/fan2_input
+            ;;
+        esac
+    done
+    return 0
+}
+
+have_vrm() { [[ -n ${SEN[vin]:-} && -n ${SEN[vrm_gpu_t]:-} && -n ${SEN[vrm_cpu_t]:-} ]]; }
+
+# Les seuils propres au VRM se lisent une seule fois (chaque lecture coûte ~10 ms).
+hw_limits() {
+    local d=${SEN[vrm_dir]:-} v ch
+    SLIM=()
+    for ch in 1 2; do
+        local tl=$((LIM[vrm_stop_c] * 1000))
+        if [[ -n $d ]] && v="$(read_val "$d/temp${ch}_max")" && ((v > 0)); then
+            local alt=$((v - LIM[vrm_margin_c] * 1000))
+            ((alt < tl)) && tl=$alt
+        fi
+        SLIM[vrm_t$ch]=$tl
+        SLIM[vrm_i$ch]=0
+        if [[ -n $d ]] && v="$(read_val "$d/curr${ch}_crit")" && ((v > 0)); then
+            SLIM[vrm_i$ch]=$((v * LIM[vrm_curr_stop_pct] / 100))
+        fi
+    done
+}
+
+track_max() {
+    local key=$1 v=$2
+    if [[ -z ${MAXV[$key]:-} ]] || ((v > MAXV[$key])); then MAXV[$key]=$v; fi
+}
+
+VIN_MIN=""
+GPU_UW=0
+REASON=""
+WARNINGS=""
+RV=""
+declare -A FAILS=()
+
+# Lit le capteur $1 dans RV. Un capteur trouvé au démarrage puis illisible SENSOR_FAIL_MAX fois
+# de suite remplit REASON : une mesure perdue n'est jamais une mesure bonne (bc250_vrm renvoie
+# justement une erreur quand le courant sort de sa plage).
+rs() {
+    local key=$1 path=${SEN[$1]:-}
+    RV=""
+    [[ -n $path ]] || return 1
+    if RV="$(read_val "$path")"; then
+        FAILS[$key]=0
+        return 0
+    fi
+    FAILS[$key]=$((${FAILS[$key]:-0} + 1))
+    if ((FAILS[$key] >= SENSOR_FAIL_MAX)) && [[ -z $REASON ]]; then
+        REASON="capteur $key illisible ${FAILS[$key]} fois de suite"
+    fi
+    return 1
+}
+
+# Lit tous les capteurs et remplit REASON au premier dépassement d'une limite d'arrêt.
+# $1 = phase (repos, charge, pause, garde)
+sample() {
+    local phase=$1 v v2
+    REASON=""
+    WARNINGS=""
+    GPU_UW=0
+    # Une limite qui n'est pas un entier rendrait sa comparaison muette : c'est un arrêt.
+    for v in "${!LIM[@]}"; do
+        is_int "${LIM[$v]}" || REASON="limite $v illisible (${LIM[$v]})"
+    done
+    [[ -z $REASON ]] || return 1
+    if rs gpu_edge && v=$RV; then
+        track_max gpu_edge "$v"
+        ((v >= LIM[gpu_edge_stop_c] * 1000)) && REASON="GPU edge $(milli "$v") °C ≥ ${LIM[gpu_edge_stop_c]} °C"
+        ((v >= LIM[gpu_edge_warn_c] * 1000)) && WARNINGS+="GPU edge $(milli "$v") °C ; "
+    fi
+    if [[ -z $REASON ]] && rs cpu_tctl && v=$RV; then
+        track_max cpu_tctl "$v"
+        ((v >= LIM[cpu_tctl_stop_c] * 1000)) && REASON="CPU Tctl $(milli "$v") °C ≥ ${LIM[cpu_tctl_stop_c]} °C"
+        ((v >= LIM[cpu_tctl_warn_c] * 1000)) && WARNINGS+="CPU Tctl $(milli "$v") °C ; "
+    fi
+    if [[ -z $REASON ]] && rs nvme && v=$RV; then
+        track_max nvme "$v"
+        ((v >= LIM[nvme_stop_c] * 1000)) && REASON="SSD $(milli "$v") °C ≥ ${LIM[nvme_stop_c]} °C"
+    fi
+    if [[ -z $REASON ]] && rs vrm_cpu_t && v=$RV; then
+        track_max vrm_cpu_t "$v"
+        ((v >= SLIM[vrm_t1])) && REASON="VRM CPU $(milli "$v") °C ≥ $(milli "${SLIM[vrm_t1]}") °C"
+    fi
+    if [[ -z $REASON ]] && rs vrm_gpu_t && v=$RV; then
+        track_max vrm_gpu_t "$v"
+        ((v >= SLIM[vrm_t2])) && REASON="VRM GPU $(milli "$v") °C ≥ $(milli "${SLIM[vrm_t2]}") °C"
+    fi
+    if [[ -z $REASON ]] && rs vrm_cpu_i && v=$RV; then
+        track_max vrm_cpu_i "$v"
+        ((SLIM[vrm_i1] > 0 && v >= SLIM[vrm_i1])) && REASON="courant VRM CPU $(milli "$v") A ≥ $(milli "${SLIM[vrm_i1]}") A"
+    fi
+    if [[ -z $REASON ]] && rs vrm_gpu_i && v=$RV; then
+        track_max vrm_gpu_i "$v"
+        ((SLIM[vrm_i2] > 0 && v >= SLIM[vrm_i2])) && REASON="courant VRM GPU $(milli "$v") A ≥ $(milli "${SLIM[vrm_i2]}") A"
+    fi
+    if [[ -z $REASON ]] && rs vin && v=$RV; then
+        if [[ -z $VIN_MIN ]] || ((v < VIN_MIN)); then VIN_MIN=$v; fi
+        ((v < LIM[vin_stop_mv])) && REASON="12 V d'entrée à $v mV < ${LIM[vin_stop_mv]} mV"
+        ((v < LIM[vin_warn_mv])) && WARNINGS+="12 V à $v mV ; "
+    fi
+    if [[ -z $REASON ]] && rs vrm_cpu_p && v=$RV && rs vrm_gpu_p && v2=$RV; then
+        GPU_UW=$v2
+        track_max power $((v + v2))
+        ((v + v2 >= LIM[power_stop_w] * 1000000)) && REASON="puissance CPU+GPU $(((v + v2) / 1000000)) W ≥ ${LIM[power_stop_w]} W"
+    fi
+    if [[ -z $REASON ]] && rs gpu_vdd && v=$RV; then
+        track_max gpu_vdd "$v"
+        ((v > LIM[gpu_vdd_stop_mv])) && REASON="tension GPU (vddgfx) $v mV > ${LIM[gpu_vdd_stop_mv]} mV"
+    fi
+    if [[ -z $REASON ]] && rs vrm_gpu_v && v=$RV; then
+        track_max vrm_gpu_v "$v"
+        ((v > LIM[gpu_vdd_stop_mv])) && REASON="tension GPU (VRM) $v mV > ${LIM[gpu_vdd_stop_mv]} mV"
+    fi
+    if [[ -z $REASON ]] && rs vrm_cpu_v && v=$RV; then
+        track_max vrm_cpu_v "$v"
+        ((v > LIM[cpu_vdd_stop_mv])) && REASON="tension CPU (VRM) $v mV > ${LIM[cpu_vdd_stop_mv]} mV"
+    fi
+    if [[ -z $REASON && $phase == charge ]] && ((LIM[fan_min_rpm] > 0)) && rs fan && v=$RV; then
+        ((v < LIM[fan_min_rpm])) && REASON="ventilateur à $v tr/min < ${LIM[fan_min_rpm]} tr/min"
+    fi
+    [[ -z $REASON ]]
+}
+
+# ---------------------------------------------------------------------------
+# Journal du noyau
+# ---------------------------------------------------------------------------
+
+KLOG_BASE=0
+KLOG_SINCE=0
+
+klog_init() {
+    if [[ $TEST == 1 ]]; then
+        KLOG_BASE=0
+        [[ -r $ROOT/klog ]] && KLOG_BASE=$(wc -l <"$ROOT/klog")
+    else
+        KLOG_SINCE=$(date +%s)
+    fi
+}
+
+klog_new() {
+    if [[ $TEST == 1 ]]; then
+        [[ -r $ROOT/klog ]] && tail -n +"$((KLOG_BASE + 1))" -- "$ROOT/klog"
+        return 0
+    fi
+    journalctl -k -o cat --no-pager --since "@$KLOG_SINCE" 2>/dev/null
+}
+
+# Le journal est lu jusqu'au bout : s'arrêter à la première ligne trouvée (grep -m1) couperait
+# journalctl, et pipefail ferait passer l'erreur trouvée pour une absence d'erreur.
+klog_bad() {
+    local found
+    found="$(klog_new | grep -E -- "$KLOG_RE")"
+    [[ -n $found ]] || return 1
+    printf '%s\n' "${found%%$'\n'*}"
+}
+
+# ---------------------------------------------------------------------------
+# Moteur d'étages : sauvegarde, manifeste, retour arrière
+# ---------------------------------------------------------------------------
+
+stage_dir() { printf '%s/stages/%s' "$STATE" "$1"; }
+stage_applied() { [[ -e $(stage_dir "$1")/applied ]]; }
+# Étage commencé et jamais terminé (gel, coupure, processus tué) : « pending » est posé avant le
+# premier fichier touché et ne s'en va qu'une fois « applied » écrit.
+stage_pending() { [[ -e $(stage_dir "$1")/pending ]] && ! stage_applied "$1"; }
+is_risky() { [[ " ${RISKY_STAGES[*]} " == *" $1 "* ]]; }
+
+# Sur le disque avant de continuer : le cas prévu est justement le gel de la carte.
+to_disk() { sync -- "$@" 2>/dev/null || true; }
+
+# Processus de ce script encore en vie ($1 = fichier où son numéro est noté).
+owner_alive() {
+    local pid comm
+    pid="$(cat "$1" 2>/dev/null)"
+    is_int "$pid" && comm="$(cat "/proc/$pid/comm" 2>/dev/null)" && [[ $comm == bc250-tune || $comm == bash ]]
+}
+
+# Une seule action à la fois sur le gouverneur et le SMU : commandes et surveillance prennent ce
+# verrou ($1 = secondes d'attente). Le noyau le rend si le processus meurt.
+LOCKED=0
+lock_actions() {
+    ((LOCKED)) && return 0
+    mkdir -p -- "$RUNDIR" 2>/dev/null
+    { exec 8>"$RUNDIR/lock"; } 2>/dev/null || return 1
+    if ! flock -w "$1" 8; then
+        exec 8>&-
+        return 1
+    fi
+    LOCKED=1
+}
+unlock_actions() {
+    ((LOCKED)) || return 0
+    exec 8>&-
+    LOCKED=0
+}
+is_stage() {
+    local s
+    for s in "${STAGES[@]}"; do [[ $s == "$1" ]] && return 0; done
+    return 1
+}
+
+# Premier étage risqué appliqué ou resté incomplet ; renvoie 1 s'il n'y en a pas.
+risky_applied() {
+    local s
+    for s in "${RISKY_STAGES[@]}"; do
+        if stage_applied "$s" || stage_pending "$s"; then
+            printf '%s' "$s"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CUR_STAGE=""
+CUR_DIR=""
+
+m_add() {
+    local IFS=$'\t'
+    printf '%s\n' "$*" >>"$CUR_DIR/manifest" || return 1
+    to_disk "$CUR_DIR/manifest"
+}
+
+m_has() {
+    awk -F'\t' -v t="$1" -v k="$2" '$1==t && $2==k {f=1} END {exit !f}' "$CUR_DIR/manifest"
+}
+
+stage_begin() {
+    CUR_STAGE=$1
+    CUR_DIR="$(stage_dir "$1")"
+    if is_risky "$1"; then
+        lock_actions 60 || die 1 "une autre action de bc250-tune est en cours : réessayez ensuite"
+    fi
+    stage_applied "$1" && die 2 "l'étage $1 est déjà appliqué (bc250-tune rollback $1 pour revenir en arrière)"
+    # Un étage resté incomplet est défait d'abord : sa sauvegarde est le seul original, et l'étage
+    # qui commence prendrait sinon son réglage jamais essayé pour l'état d'avant.
+    local t
+    for t in "${STAGES[@]}"; do
+        stage_pending "$t" || continue
+        owner_alive "$(stage_dir "$t")/pending" && die 2 "l'étage $t est en cours d'application dans un autre terminal"
+        undo_pending "$t" || die 1 "étage $t resté incomplet et impossible à défaire : rien d'autre n'est changé"
+    done
+    # Reste d'une version qui ne posait pas de marque : gardé de côté, jamais remis d'office.
+    if [[ -s $CUR_DIR/manifest ]]; then
+        t="$STATE/reste-$1-$(date '+%Y%m%d-%H%M%S')-$$"
+        mv -T -- "$CUR_DIR" "$t" || die 1 "impossible de mettre de côté $CUR_DIR"
+        warn "ancienne sauvegarde incomplète de l'étage $1 mise de côté dans $t"
+    fi
+    rm -rf -- "$CUR_DIR"
+    mkdir -p -- "$CUR_DIR/backup" || die 1 "impossible de créer $CUR_DIR"
+    : >"$CUR_DIR/manifest"
+    printf '%s\n' "$$" >"$CUR_DIR/pending.tmp" && mv -f -- "$CUR_DIR/pending.tmp" "$CUR_DIR/pending" ||
+        die 1 "impossible d'écrire dans $CUR_DIR"
+    to_disk "$CUR_DIR/pending" "$CUR_DIR" "$STATE/stages" "$STATE"
+    trap stage_interrupted INT TERM HUP
+    log debut "$1"
+}
+
+# Ctrl-C, fin de session SSH ou arrêt pendant l'application.
+stage_interrupted() {
+    trap '' INT TERM HUP
+    if stage_pending "$CUR_STAGE"; then
+        stage_abort
+        printf 'bc250-tune : étage %s interrompu\n' "$CUR_STAGE" >&2
+    fi
+    exit 130
+}
+
+# Défait un étage resté incomplet, d'après ce qu'il avait déjà noté.
+undo_pending() {
+    local dir
+    dir="$(stage_dir "$1")"
+    warn "étage $1 interrompu pendant son application : retour à l'état d'avant"
+    if ! rollback_dir "$dir"; then
+        log retour-incomplet "$1"
+        return 1
+    fi
+    drop_dir "$dir"
+    stack_remove "$1"
+    log retour "$1 (application interrompue)"
+}
+
+# Le gouverneur est arrêté le temps d'écrire au SMU. Interrompu là, il doit repartir au retour.
+gov_pause() {
+    unit_is_active "$GOV_UNIT" || return 0
+    : >"$CUR_DIR/gov-stopped"
+    to_disk "$CUR_DIR/gov-stopped" "$CUR_DIR"
+    sysd stop "$GOV_UNIT"
+}
+gov_resume() {
+    [[ -e $CUR_DIR/gov-stopped ]] || return 0
+    sysd start "$GOV_UNIT"
+    rm -f -- "$CUR_DIR/gov-stopped"
+}
+
+rec_file() {
+    local path=$1 full n
+    full="$(p "$path")"
+    m_has F "$path" && return 0
+    if [[ -e $full || -L $full ]]; then
+        n=$(wc -l <"$CUR_DIR/manifest")
+        cp -a -- "$full" "$CUR_DIR/backup/$n" || return 1
+        to_disk "$CUR_DIR/backup/$n" "$CUR_DIR/backup"
+        m_add F "$path" "$n"
+    else
+        m_add F "$path" -
+    fi
+}
+
+ensure_dir() {
+    local path=$1
+    [[ -d $(p "$path") ]] && return 0
+    ensure_dir "$(dirname -- "$path")" || return 1
+    mkdir -- "$(p "$path")" || return 1
+    m_add DIR "$path"
+}
+
+put_file() {
+    local path=$1 mode=$2 content=$3 full tmp
+    full="$(p "$path")"
+    ensure_dir "$(dirname -- "$path")" || return 1
+    rec_file "$path" || return 1
+    tmp="$(mktemp "$(dirname -- "$full")/.bc250-tune.XXXXXX")" || return 1
+    if printf '%s' "$content" >"$tmp" && chmod "$mode" "$tmp" && mv -f -- "$tmp" "$full"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+put_copy() {
+    local path=$1 mode=$2 src=$3 full tmp
+    full="$(p "$path")"
+    ensure_dir "$(dirname -- "$path")" || return 1
+    rec_file "$path" || return 1
+    tmp="$(mktemp "$(dirname -- "$full")/.bc250-tune.XXXXXX")" || return 1
+    if cp -- "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f -- "$tmp" "$full"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+rec_unit() {
+    local u=$1 en=0 ac=0
+    m_has U "$u" && return 0
+    unit_is_enabled "$u" && en=1
+    unit_is_active "$u" && ac=1
+    m_add U "$u" "$en" "$ac"
+}
+
+rec_sys() {
+    local path=$1 full v=""
+    full="$(p "$path")"
+    [[ -r $full ]] || return 0
+    m_has S "$path" && return 0
+    IFS= read -r v <"$full" || true
+    m_add S "$path" "${v//$'\t'/ }"
+}
+
+set_sys() {
+    local path=$1 value=$2 full
+    full="$(p "$path")"
+    [[ -e $full ]] || return 0
+    rec_sys "$path"
+    printf '%s\n' "$value" >"$full" 2>/dev/null || warn "écriture impossible dans $path (valeur appliquée au prochain démarrage)"
+}
+
+rec_post() { m_has POST "$1" || m_add POST "$1"; }
+
+stage_finish() {
+    printf '%s\n' "$CUR_STAGE" >>"$STATE/stack"
+    {
+        printf 'date=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S')"
+        printf 'params=%s\n' "$1"
+    } >"$CUR_DIR/applied"
+    to_disk "$CUR_DIR/applied" "$CUR_DIR" "$STATE/stack"
+    rm -f -- "$CUR_DIR/pending"
+    trap - INT TERM HUP
+    unlock_actions
+    log applique "$CUR_STAGE $1"
+}
+
+stage_abort() {
+    warn "échec de l'étage $CUR_STAGE : retour à l'état d'avant"
+    if ! rollback_dir "$CUR_DIR"; then
+        log retour-incomplet "$CUR_STAGE"
+        warn "retour incomplet : la sauvegarde est gardée dans $CUR_DIR"
+        return 1
+    fi
+    drop_dir "$CUR_DIR"
+    log abandon "$CUR_STAGE"
+}
+
+regen_initramfs() {
+    if has_cmd limine-mkinitcpio; then
+        run limine-mkinitcpio
+    elif has_cmd mkinitcpio; then
+        run mkinitcpio -P
+    else
+        warn "ni limine-mkinitcpio ni mkinitcpio : régénérez l'initramfs vous-même"
+        return 1
+    fi
+}
+
+post_action() {
+    local action=$1 dir=$2 was
+    case $action in
+    daemon-reload) [[ $BOOT_CONTEXT == 1 ]] || sysd daemon-reload ;;
+    initramfs) regen_initramfs || warn "initramfs à régénérer à la main" ;;
+    restart-governor)
+        [[ $BOOT_CONTEXT == 1 ]] && return 0
+        unit_is_active "$GOV_UNIT" && sysd restart "$GOV_UNIT"
+        ;;
+    restart-scx)
+        [[ $BOOT_CONTEXT == 1 ]] && return 0
+        unit_is_active "$SCX_UNIT" && sysd restart "$SCX_UNIT"
+        ;;
+    smu-cpu-defaults)
+        [[ $BOOT_CONTEXT == 1 ]] && return 0
+        is_bc250 || return 0
+        was=0
+        unit_is_active "$GOV_UNIT" && was=1
+        ((was)) && sysd stop "$GOV_UNIT"
+        py smu.py cpu-defaults || warn "remise à zéro du SMU impossible : redémarrez la machine"
+        ((was)) && sysd start "$GOV_UNIT"
+        ;;
+    fan-release) fan_release "$dir" ;;
+    cmos-restore)
+        [[ -e $dir/cmos.bak ]] || return 0
+        if ! is_bc250; then
+            warn "cette machine n'est pas une BC-250 : sa CMOS n'est pas touchée ; défaites cet étage sur la carte d'origine"
+            return 1
+        fi
+        py memcfg.py restore "$dir/cmos.bak" || { warn "restauration de la CMOS impossible"; return 1; }
+        ;;
+    esac
+    return 0
+}
+
+# Remet une copie à sa place sans jamais laisser la place vide : à côté, sur le disque, puis renommée.
+restore_file() {
+    local src=$1 full=$2 parent tmp
+    parent="$(dirname -- "$full")"
+    [[ -e $src || -L $src ]] && mkdir -p -- "$parent" || return 1
+    tmp="$(mktemp -u "$parent/.bc250-tune.XXXXXX")" || return 1
+    if cp -a -- "$src" "$tmp" && { [[ -L $tmp ]] || sync -- "$tmp"; } && mv -fT -- "$tmp" "$full"; then
+        sync -- "$parent" 2>/dev/null
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# Renvoie 1 si quelque chose n'a pas pu être remis : l'appelant garde alors la sauvegarde.
+rollback_dir() {
+    local dir=$1 man="$1/manifest" i type a b c u en ac failed=0
+    [[ -f $man ]] || return 0
+    local -a lines posts=()
+    mapfile -t lines <"$man"
+    # 1. services : état d'avant (arrêt et désactivation de ceux qu'on a créés)
+    for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
+        IFS=$'\t' read -r type a b c <<<"${lines[i]}"
+        [[ $type == U ]] || continue
+        u=$a en=$b ac=$c
+        if [[ $BOOT_CONTEXT == 1 ]]; then
+            if [[ $en == 1 ]]; then sysd enable "$u"; else sysd disable "$u"; fi
+            continue
+        fi
+        if [[ $ac == 1 ]]; then :; else unit_is_active "$u" && sysd stop "$u"; fi
+        if [[ $en == 1 ]]; then sysd enable "$u"; else unit_is_enabled "$u" && sysd disable "$u"; fi
+    done
+    # 2. fichiers, valeurs du noyau et dossiers, dans l'ordre inverse
+    for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
+        IFS=$'\t' read -r type a b c <<<"${lines[i]}"
+        case $type in
+        F)
+            if [[ $b == - ]]; then
+                rm -f -- "$(p "$a")"
+            else
+                restore_file "$dir/backup/$b" "$(p "$a")" || {
+                    warn "restauration impossible : $a (original gardé dans $dir/backup/$b)"
+                    failed=1
+                }
+            fi
+            ;;
+        S) printf '%s\n' "$b" >"$(p "$a")" 2>/dev/null || warn "valeur non restaurée : $a (revient au prochain démarrage)" ;;
+        DIR) rmdir -- "$(p "$a")" 2>/dev/null || warn "dossier non vide laissé en place : $a" ;;
+        POST) posts=("$a" "${posts[@]}") ;;
+        esac
+    done
+    # 3. relance des services actifs avant et actions de fin
+    for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
+        IFS=$'\t' read -r type a b c <<<"${lines[i]}"
+        [[ $type == U && $c == 1 && $BOOT_CONTEXT != 1 ]] || continue
+        unit_is_active "$a" || sysd start "$a"
+    done
+    for a in "${posts[@]}"; do post_action "$a" "$dir" || failed=1; done
+    if [[ -e $dir/gov-stopped && $BOOT_CONTEXT != 1 ]]; then
+        unit_is_active "$GOV_UNIT" || sysd start "$GOV_UNIT"
+    fi
+    return $failed
+}
+
+stack_remove() {
+    [[ -f $STATE/stack ]] || return 0
+    grep -vxF -- "$1" "$STATE/stack" >"$STATE/stack.tmp" || true
+    mv -f -- "$STATE/stack.tmp" "$STATE/stack"
+}
+
+# Un renommage d'abord : une coupure pendant l'effacement ne laisse pas un étage sans sauvegarde.
+drop_dir() {
+    rm -rf -- "$1.defait"
+    mv -T -- "$1" "$1.defait" && rm -rf -- "$1.defait"
+}
+
+# Étages appliqués APRÈS $1 qui ont sauvegardé un même fichier. Leur sauvegarde contient l'état
+# laissé par $1 : défaire $1 seul, puis eux, ferait revenir le réglage de $1 sans son étage
+# (par exemple la courbe GPU à 2200 MHz alors que l'étage gpu n'existe plus).
+later_sharing() {
+    local s=$1 t after=0 mine
+    [[ -f $STATE/stack ]] || return 0
+    mine="$(awk -F'\t' '$1=="F"{print $2}' "$(stage_dir "$s")/manifest" 2>/dev/null | sort -u)"
+    [[ -n $mine ]] || return 0
+    while IFS= read -r t; do
+        if [[ $t == "$s" ]]; then after=1; continue; fi
+        ((after)) && stage_applied "$t" || continue
+        if awk -F'\t' '$1=="F"{print $2}' "$(stage_dir "$t")/manifest" 2>/dev/null | sort -u |
+            grep -qxF -f <(printf '%s\n' "$mine"); then
+            printf '%s\n' "$t"
+        fi
+    done <"$STATE/stack"
+}
+
+rollback_stage() {
+    local s=$1 dir i
+    local -a deps=()
+    dir="$(stage_dir "$s")"
+    stage_applied "$s" || die 2 "l'étage $s n'est pas appliqué"
+    mapfile -t deps < <(later_sharing "$s" | awk '!seen[$0]++')
+    if ((${#deps[@]})); then
+        [[ $ASSUME_YES == 1 || $ROLLBACK_CASCADE == 1 ]] ||
+            die 2 "défaites d'abord ${deps[*]} : appliqué après $s, il a sauvegardé le même fichier"
+        for ((i = ${#deps[@]} - 1; i >= 0; i--)); do
+            stage_applied "${deps[i]}" || continue
+            say "L'étage ${deps[i]} partage un fichier avec $s : il est défait d'abord."
+            rollback_stage "${deps[i]}" || return 1
+        done
+    fi
+    if is_risky "$s" && ((!LOCKED)); then
+        lock_actions 60 || warn "une autre action de bc250-tune dure : retour arrière sans l'attendre"
+    fi
+    if ! rollback_dir "$dir"; then
+        log retour-incomplet "$s"
+        warn "étage $s : retour incomplet, sa sauvegarde est gardée ; corrigez la cause puis relancez bc250-tune rollback $s"
+        return 1
+    fi
+    drop_dir "$dir"
+    stack_remove "$s"
+    [[ $s == cores ]] && rm -f -- "$STATE/cores-attempts"
+    log retour "$s"
+    say "Étage $s : état d'avant rétabli."
+    if ! is_bc250; then
+        say "  Autre machine qu'une BC-250 : fichiers et services seulement, aucun réglage matériel touché."
+        return 0
+    fi
+    case $s in
+    acpi) say "  Redémarrez pour que l'initramfs sans tables ACPI soit chargé." ;;
+    sensors) say "  Les modules restent chargés jusqu'au prochain redémarrage." ;;
+    cpu) say "  Le SMU est revenu à 3500 MHz sans décalage ; un redémarrage rend l'état exact d'avant." ;;
+    fan) say "  Le ventilateur est rendu à son mode d'origine (BIOS)." ;;
+    cores) say "  Le masque de cœurs reste à 0xFF jusqu'à une coupure secteur de 60 s." ;;
+    shader-cache) say "  Effet à la prochaine ouverture de session." ;;
+    esac
+    return 0
+}
+
+need_stage() {
+    stage_applied "$1" || die 5 "l'étage « $1 » doit être appliqué avant (bc250-tune apply $1)"
+}
+
+need_vrm() {
+    have_vrm && return 0
+    die 5 "aucun capteur VRM ni 12 V (module bc250_vrm) : refus d'aller plus loin. Installez-le d'abord (docs/MATERIEL.md, « Capteurs »), puis bc250-tune apply sensors."
+}
+
+# Un service lancé en root ne doit pas exécuter un fichier modifiable par un utilisateur.
+need_safe_install() {
+    [[ $TEST == 1 ]] && return 0
+    local f owner perm
+    for f in "$SELF" "$HERE" "$LIBDIR" "$LIBDIR"/*.py; do
+        owner=$(stat -c %u -- "$f") || die 1 "lecture impossible : $f"
+        perm=$(stat -c %a -- "$f")
+        [[ $owner == 0 ]] || die 6 "$f n'appartient pas à root. Installez d'abord le script (README, « Installation ») : un service root ne doit pas lancer un fichier modifiable par un utilisateur."
+        ((8#$perm & 8#022)) && die 6 "$f est modifiable par d'autres que root : refus."
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Étages
+# ---------------------------------------------------------------------------
+
+stage_text() {
+    case $1 in
+    guard) say "Surveillance en continu (1 lecture/s) et contrôle au démarrage.
+  Gain : aucun, c'est la condition des étages gpu, cpu et cores.
+  Change : bc250-tune-guard.service, bc250-tune-boot.service.
+  Au premier dépassement : plage GPU ramenée à 1000-1500 MHz par D-Bus ;
+  si le GPU reste au-dessus de sa limite 10 s alors que le gouverneur est arrêté ou ne répond pas,
+  ou si une température (GPU, CPU, VRM) y reste 60 s malgré tout : arrêt propre de la machine.
+  Au démarrage : si un essai n'a pas fini (gel, coupure), l'étage essayé est défait." ;;
+    sensors) say "Charge les capteurs du VRM (bc250_vrm : 12 V, courants, températures) ; avec « fan », aussi nct6683 force=1 (ventilateur, lecture seule).
+  Gain : aucun ; sans eux, les étages gpu, cpu et cores sont refusés.
+  Change : /etc/modules-load.d/bc250-tune.conf, /etc/modprobe.d/bc250-tune-nct6683.conf.
+  Le module bc250_vrm s'installe à part (DKMS, docs/MATERIEL.md)." ;;
+    fan) say "Courbe du ventilateur : max(GPU edge, CPU Tctl) -> sortie PWM du pilote nct6687 (sortie 2 par défaut).
+  ${FAN_PWM_MIN}/255 au plus bas, 100 % dès ${FAN_FULL_C} °C, 100 % si une température ne se lit plus ; mode d'origine rendu à l'arrêt du service.
+  Gain : le GPU reste sous le bridage du gouverneur (85 °C) ; mesures d'une carte dans docs/MESURES.md.
+  Change : $FAN_UNIT (et /etc/modules-load.d/bc250-tune-fan.conf si nct6687 ne se charge pas déjà)." ;;
+    acpi) say "Tables ACPI de e-tho/bc250-acpi-fix v1.1.1 (C1/C2 et 8 états de fréquence, 16 fils).
+  Gain : cpufreq et états de repos ; moins de chaleur au repos.
+  Change : /etc/initcpio/acpi_override/*.aml, /etc/mkinitcpio.conf.d/bc250-tune-acpi.conf, initramfs.
+  Demande iasl (paquet acpica). Effet au redémarrage." ;;
+    smu-order) say "Ordonne bc250-smu-oc avant le gouverneur GPU (fin de la course entre les deux clients du SMU).
+  Change : deux fichiers de complément systemd." ;;
+    scx-gaming) say "scx_lavd en mode « Gaming » (/etc/scx_loader.toml).
+  Gain rapporté : scx_lavd contre l'ordonnanceur par défaut, 1 % bas de 42,9 à 48,2 i/s sur Elden Ring ; le mode Gaming garde en plus tous les cœurs à pleine fréquence en charge.
+  Risque faible (le noyau éjecte un ordonnanceur fautif)." ;;
+    shader-cache) say "MESA_SHADER_CACHE_MAX_SIZE=10G pour les sessions (/etc/environment.d).
+  Gain : moins de recompilations de shaders dans les émulateurs (plafond Mesa : 1 Go)." ;;
+    kyty-mem) say "Réglages mémoire pour l'émulateur PS5 Kyty : shrinker zswap coupé, lru_gen min_ttl_ms=0, compact_unevictable_allowed=0.
+  Gain rapporté : évite les arrêts de Kyty par manque de mémoire." ;;
+    gpu) say "GPU : plafond du gouverneur à 2050, 2100 (défaut), 2150 ou 2200 MHz, avec la courbe de tension de référence.
+  Gain rapporté : +4,5 à 11 % à 2100 MHz quand le jeu est limité par le GPU.
+  Change : $GOV_CONF_REL (sauvegardé), redémarrage du gouverneur.
+  Gardé aux démarrages suivants seulement après un essai complet (validate --stage gpu) ; défait en profil sûr.
+  Jamais au-delà de 2200 MHz ni de 1075 mV ; refusé avec plus de 24 CU.
+  Noyau de MastaG : le gouverneur passe aussi en mode noyau (set-method, method = kernel, fix-metrics = false, temp-read = sysfs)." ;;
+    govcurve) say "GPU : courbe mesurée sur votre carte, « MHz:mV » (exemple : \"2000:910 2100:960\"), à la place de l'étage gpu.
+  Remplace les points à partir de la plus basse fréquence donnée ; tension jamais décroissante, jamais sous 900 mV dès 1850 MHz
+  ni sous la droite 2000/900 → 2100/950 mV, courbe de référence au-delà de 2100 MHz ; jamais au-delà de 2200 MHz ni de 1075 mV. Courbe refusée par le gouverneur : ancienne courbe remise.
+  Change : $GOV_CONF_REL (sauvegardé), redémarrage du gouverneur ; noyau de MastaG : gouverneur en mode noyau.
+  Gardé aux démarrages suivants seulement après un essai complet (validate --stage govcurve) ; défait en profil sûr ; refusé avec plus de 24 CU." ;;
+    cpu) say "CPU : fréquence maximale et décalage de courbe par le SMU (exemple : 3500 -34).
+  Jamais au-dessus de 3500 MHz sans décalage négatif ; tension prévue ≤ 1250 mV, tension relue après écriture.
+  Appliqué tout de suite, réappliqué au démarrage seulement après un essai validé.
+  Change : $CPU_CONF_REL, bc250-tune-cpu.service ; bc250-smu-oc.service est désactivé s'il existe." ;;
+    cores) say "8 cœurs : masque SMU 0x77 -> 0xFF (message 0x98), visible après un redémarrage à chaud.
+  Gain rapporté : +10 à 27 % en charge CPU (7-zip). Un cœur caché peut être défectueux : chacun est testé seul, puis tous ensemble.
+  Change : bc250-tune-cores.service (réarme le masque après un démarrage à froid, seulement une fois les 8 cœurs validés, 2 essais au plus, jamais de redémarrage automatique)." ;;
+    vram) say "Réserve vidéo par la CMOS (UMA_SIZE) : 512, 1024, 4096, 6144 ou 8192 Mio. 2048 est refusé.
+  Signature, somme de contrôle et plages vérifiées ; horloge et timings GDDR6 jamais touchés.
+  Effet au prochain démarrage. Un effacement de la CMOS rend la valeur d'usine." ;;
+    esac
+}
+
+# Écrit dans STAGE_BLOCKERS les raisons qui empêchent un étage ; renvoie 1 s'il y en a.
+STAGE_BLOCKERS=""
+stage_blockers() {
+    local s=$1 f
+    STAGE_BLOCKERS=""
+    add() { STAGE_BLOCKERS+="$1 ; "; }
+    case $s in
+    guard) : ;;
+    sensors)
+        if ! has_module bc250_vrm && ! has_module nct6683; then add "ni bc250_vrm ni nct6683 disponibles"; fi
+        ;;
+    acpi)
+        has_cmd iasl || add "iasl absent (paquet acpica)"
+        has_cmd mkinitcpio || add "mkinitcpio absent"
+        efivar_nonzero MeiMeiDXEv3AcpiVar && add "BIOS MeiMeiDXEv3 : son injection ACPI est activée (MeiMeiDXEv3AcpiVar) ; ne cumulez pas deux jeux de tables"
+        [[ -e $(p /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver) ]] &&
+            add "cpufreq déjà présent : le BIOS fournit déjà des tables CPU (BIOS modifié ?) ; des tables en double peuvent empêcher le démarrage"
+        for f in "$(p /etc/initcpio/acpi_override)"/*.aml; do
+            case ${f##*/} in SSDT-CPU.aml | SSDT-PST.aml | SSDT-STUBS.aml) ;; *) add "table ACPI étrangère déjà présente : ${f##*/}" ;; esac
+        done
+        ;;
+    fan)
+        local ch=${FAN_CH:-2} u hw
+        if hw="$(fan_hwmon "$ch")"; then
+            # Mode manuel déjà posé : un autre outil la pilote, et ce mode serait « rendu » au retour
+            # arrière, ventilateur figé à sa dernière vitesse.
+            [[ "$(read_val "$hw/pwm${ch}_enable")" == 1 ]] && add "sortie PWM $ch déjà en mode manuel : un autre outil pilote le ventilateur ; rendez-la à son mode automatique d'abord"
+        else
+            add "aucune sortie PWM $ch du pilote nct6687 (noyau de MastaG, ou DKMS Fred78290/nct6687d ; nct6683 ne sait que lire)"
+        fi
+        [[ -d $(p /sys/module/nct6683) ]] && add "nct6683 est chargé : jamais avec nct6687"
+        [[ -n ${SEN[gpu_edge]:-} && -n ${SEN[cpu_tctl]:-} ]] || add "températures GPU edge et CPU Tctl illisibles"
+        for u in "${OTHER_FAN_UNITS[@]}"; do
+            { unit_is_enabled "$u" || unit_is_active "$u"; } && add "$u pilote déjà le ventilateur : arrêtez-le et désactivez-le d'abord"
+        done
+        ;;
+    smu-order)
+        unit_file_exists "$SMUOC_UNIT" || add "$SMUOC_UNIT absent"
+        unit_file_exists "$GOV_UNIT" || add "$GOV_UNIT absent"
+        stage_applied cpu && add "l'étage cpu remplace bc250-smu-oc"
+        ;;
+    scx-gaming) unit_file_exists "$SCX_UNIT" || add "$SCX_UNIT absent" ;;
+    shader-cache | kyty-mem) : ;;
+    gpu | govcurve)
+        stage_applied guard || add "étage guard non appliqué"
+        have_vrm || add "capteurs VRM absents"
+        [[ -r $(p "$GOV_CONF_REL") ]] || add "configuration du gouverneur absente"
+        f="$(extra_cu_reason)" && add "plus de 24 CU actifs ($f) : plafonnez le GPU vers 1500 MHz à la main (docs/ETAGES.md, « 40 CU »)"
+        unit_file_exists "$GOV_UNIT" || add "$GOV_UNIT absent"
+        [[ $s == gpu ]] && stage_applied govcurve && add "l'étage govcurve règle déjà la courbe : défaites-le d'abord"
+        [[ $s == govcurve ]] && stage_applied gpu && add "l'étage gpu règle déjà la courbe : défaites-le d'abord (govcurve le remplace)"
+        ;;
+    cpu)
+        stage_applied guard || add "étage guard non appliqué"
+        have_vrm || add "capteurs VRM absents"
+        case "$(dcbtc_state)" in activé*) add "option BIOS DC BTC $(dcbtc_state) (laissée par bc250-sleep ?) : remettez-la sur Auto" ;; esac
+        ;;
+    cores)
+        stage_applied guard || add "étage guard non appliqué"
+        have_vrm || add "capteurs VRM absents"
+        mastag_kernel && add "noyau BC-250 de MastaG : la télémétrie à 8 cœurs serait fausse sans SMU patché"
+        meimei_bios && add "BIOS MeiMeiDXEv3 : les cœurs se choisissent dans son menu (Advanced, « MeiMeiDXEv3 Menu »), avec son SMU patché"
+        (($(online_threads) >= 16)) && add "16 fils déjà en ligne (BIOS modifié ou masque déjà réarmé) : testez les cœurs avec validate --load core:N, l'étage est inutile"
+        stage_applied acpi || [[ -d $(p /sys/devices/system/cpu/cpu0/cpufreq) ]] || add "étage acpi non appliqué (les fils 12 à 15 n'auraient aucun état de repos)"
+        ;;
+    vram)
+        [[ $TEST == 1 || -e /dev/port ]] || add "/dev/port absent"
+        meimei_bios && add "BIOS à onglet Chipset (MeiMeiDXEv3) : réglez la réserve dans Chipset › GFX (UMA_SPECIFIED) ; l'écriture CMOS n'a pas été essayée avec ce BIOS"
+        ;;
+    esac
+    unset -f add
+    [[ -z $STAGE_BLOCKERS ]]
+}
+
+unit_text() {
+    # $1 description, $2 commande, $3 lignes [Unit] supplémentaires, $4 type, $5 lignes [Service]
+    local extra=$3 type=${4:-oneshot} svc=${5:-}
+    printf '[Unit]\nDescription=%s\n%s\n[Service]\nType=%s\n' "$1" "$extra" "$type"
+    [[ -n $svc ]] && printf '%s\n' "$svc"
+    if [[ $type == oneshot ]]; then
+        printf 'RemainAfterExit=yes\n'
+    else
+        printf 'Restart=always\nRestartSec=5\n'
+    fi
+    printf 'ExecStart=%s %s\n\n[Install]\nWantedBy=multi-user.target\n' "$SELF" "$2"
+}
+
+apply_guard() {
+    need_safe_install
+    confirm "Installer et démarrer la surveillance (bc250-tune-guard) et le contrôle au démarrage (bc250-tune-boot) ?" || return 3
+    stage_begin guard
+    rec_unit bc250-tune-guard.service
+    rec_unit bc250-tune-boot.service
+    put_file /etc/systemd/system/bc250-tune-guard.service 0644 \
+        "$(unit_text "BC250-Tune : surveillance des températures et de l'alimentation" guard "After=$GOV_UNIT" simple)"$'\n' || return 1
+    put_file /etc/systemd/system/bc250-tune-boot.service 0644 \
+        "$(unit_text "BC250-Tune : profil sûr après un essai interrompu" boot-check "After=local-fs.target
+Before=$GOV_UNIT $SMUOC_UNIT bc250-tune-cpu.service bc250-tune-cores.service")"$'\n' || return 1
+    rec_post daemon-reload
+    sysd daemon-reload
+    sysd enable bc250-tune-boot.service || return 1
+    sysd enable --now bc250-tune-guard.service || return 1
+    stage_finish ""
+}
+
+apply_sensors() {
+    local want_fan=0 lines="" conflict=0
+    [[ ${1:-} == fan ]] && want_fan=1
+    [[ -n ${1:-} && ${1:-} != fan ]] && die 2 "argument inconnu : $1 (seul « fan » est permis)"
+    if has_module bc250_vrm; then
+        lines+="bc250_vrm"$'\n'
+    else
+        warn "module bc250_vrm absent : installez Hexxeh/bc250-vrm-dkms (docs/MATERIEL.md)"
+    fi
+    if ((want_fan)); then
+        [[ -d $(p /sys/module/nct6687) ]] && conflict=1
+        grep -qs -- nct6687 "$(p /etc/modules-load.d)"/*.conf && conflict=1
+        if ((conflict)); then
+            warn "nct6687 est présent : nct6683 n'est pas chargé (jamais les deux ensemble)"
+        elif has_module nct6683; then
+            lines+="nct6683"$'\n'
+        fi
+    fi
+    [[ -n $lines ]] || die 5 "aucun module de capteurs à charger"
+    confirm "Charger au démarrage : ${lines//$'\n'/ }?" || return 3
+    stage_begin sensors
+    put_file /etc/modules-load.d/bc250-tune.conf 0644 "# bc250-tune : capteurs de la BC-250
+$lines" || return 1
+    if [[ $lines == *nct6683* ]]; then
+        put_file /etc/modprobe.d/bc250-tune-nct6683.conf 0644 "# bc250-tune : la puce n'est pas reconnue sans force=1 (lecture seule)
+options nct6683 force=1
+" || return 1
+    fi
+    local m
+    while IFS= read -r m; do
+        [[ -n $m ]] && { run modprobe "$m" || warn "modprobe $m a échoué"; }
+    done <<<"$lines"
+    stage_finish "${lines//$'\n'/ }"
+}
+
+apply_acpi() {
+    local name tmp hooks_has=0 f
+    for name in "${!ACPI_SHA[@]}"; do
+        f="$SHAREDIR/third_party/bc250-acpi-fix/$name.dsl"
+        [[ -r $f ]] || die 1 "table absente : $f"
+        [[ $(sha256sum -- "$f" | cut -d' ' -f1) == "${ACPI_SHA[$name]}" ]] || die 1 "empreinte inattendue pour $f : refus"
+    done
+    grep -Eqs '^[[:space:]]*HOOKS=.*acpi_override' "$(p /etc/mkinitcpio.conf)" && hooks_has=1
+    confirm "Installer les tables ACPI (C1/C2, cpufreq) et régénérer l'initramfs ? Effet au prochain démarrage." || return 3
+    stage_begin acpi
+    tmp="$(mktemp -d)" || return 1
+    for name in SSDT-CPU SSDT-PST SSDT-STUBS; do
+        if [[ $TEST == 1 ]]; then
+            printf 'AML %s\n' "${ACPI_SHA[$name]}" >"$tmp/$name.aml"
+            printf 'iasl -p %s %s\n' "$name" "$name.dsl" >>"$ROOT/commands.log"
+        else
+            (cd -- "$tmp" && iasl -p "$tmp/$name" "$SHAREDIR/third_party/bc250-acpi-fix/$name.dsl" >/dev/null) || {
+                rm -rf -- "$tmp"
+                return 1
+            }
+        fi
+        [[ -s $tmp/$name.aml ]] || { rm -rf -- "$tmp"; return 1; }
+        put_copy "/etc/initcpio/acpi_override/$name.aml" 0644 "$tmp/$name.aml" || { rm -rf -- "$tmp"; return 1; }
+    done
+    rm -rf -- "$tmp"
+    if ((hooks_has == 0)); then
+        put_file /etc/mkinitcpio.conf.d/bc250-tune-acpi.conf 0644 "# bc250-tune : charge les tables de /etc/initcpio/acpi_override
+HOOKS+=(acpi_override)
+" || return 1
+    fi
+    rec_post initramfs
+    regen_initramfs || return 1
+    stage_finish "e-tho/bc250-acpi-fix v1.1.1"
+    say "Redémarrez, puis vérifiez : bc250-tune check (pilote cpufreq attendu : acpi-cpufreq)."
+}
+
+apply_smu_order() {
+    confirm "Ordonner $SMUOC_UNIT avant $GOV_UNIT ?" || return 3
+    stage_begin smu-order
+    put_file "/etc/systemd/system/$SMUOC_UNIT.d/10-bc250-tune-order.conf" 0644 "[Unit]
+Before=$GOV_UNIT
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+" || return 1
+    put_file "/etc/systemd/system/$GOV_UNIT.d/10-bc250-tune-order.conf" 0644 "[Unit]
+After=$SMUOC_UNIT
+" || return 1
+    rec_post daemon-reload
+    sysd daemon-reload
+    stage_finish ""
+}
+
+apply_scx_gaming() {
+    local file content
+    file="$(p /etc/scx_loader.toml)"
+    if [[ -r $file ]]; then
+        content="$(awk '
+            /^[[:space:]]*default_mode[[:space:]]*=/ { print "default_mode = \"Gaming\""; m=1; next }
+            /^[[:space:]]*default_sched[[:space:]]*=/ { s=1 }
+            { print }
+            END {
+                if (!s) print "default_sched = \"scx_lavd\""
+                if (!m) print "default_mode = \"Gaming\""
+            }' "$file")"$'\n'
+    else
+        content='default_sched = "scx_lavd"
+default_mode = "Gaming"
+'
+    fi
+    confirm "Passer scx_loader en mode Gaming ?" || return 3
+    stage_begin scx-gaming
+    put_file /etc/scx_loader.toml 0644 "$content" || return 1
+    rec_post restart-scx
+    unit_is_active "$SCX_UNIT" && sysd restart "$SCX_UNIT"
+    stage_finish ""
+}
+
+apply_shader_cache() {
+    confirm "Porter le cache de shaders Mesa à 10 Go pour les sessions ?" || return 3
+    stage_begin shader-cache
+    put_file /etc/environment.d/90-bc250-tune-shader-cache.conf 0644 "# bc250-tune : plafond du cache de shaders Mesa (1 Go par défaut)
+MESA_SHADER_CACHE_MAX_SIZE=10G
+" || return 1
+    stage_finish ""
+}
+
+apply_kyty_mem() {
+    confirm "Appliquer les réglages mémoire de Kyty (zswap shrinker, lru_gen, compaction) ?" || return 3
+    stage_begin kyty-mem
+    put_file /etc/sysctl.d/90-bc250-tune-kyty.conf 0644 "# bc250-tune : réglages mémoire pour l'émulateur PS5 Kyty
+vm.compact_unevictable_allowed = 0
+" || return 1
+    put_file /etc/tmpfiles.d/bc250-tune-kyty.conf 0644 "# bc250-tune : réglages mémoire pour l'émulateur PS5 Kyty
+w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 0
+w /sys/module/zswap/parameters/shrinker_enabled - - - - N
+" || return 1
+    set_sys /proc/sys/vm/compact_unevictable_allowed 0
+    set_sys /sys/kernel/mm/lru_gen/min_ttl_ms 0
+    set_sys /sys/module/zswap/parameters/shrinker_enabled N
+    stage_finish ""
+}
+
+# Redémarre le gouverneur après un changement de sa configuration et vérifie qu'il tourne : une
+# courbe qu'il refuse l'arrête, et le GPU reste alors à sa fréquence de repos.
+gov_restart_checked() {
+    unit_is_active "$GOV_UNIT" || return 0
+    sysd restart "$GOV_UNIT"
+    [[ $TEST == 1 ]] || sleep 4
+    if ! unit_is_active "$GOV_UNIT"; then
+        warn "le gouverneur s'est arrêté avec la nouvelle configuration : l'ancienne est remise"
+        return 1
+    fi
+    return 0
+}
+
+# Noyau de MastaG : gouverneur en mode noyau (ses auteurs et ceux de bc250-packages relient
+# set-method = smu et fix-metrics = true à des dépassements de délai d'anneau GPU).
+gov_kernel_methods() {
+    mastag_kernel || return 0
+    py govcfg.py set-methods "$(p "$GOV_CONF_REL")" kernel
+}
+
+apply_gpu() {
+    local target=${1:-2100} out
+    is_int "$target" || die 2 "fréquence entière attendue"
+    case $target in 2050 | 2100 | 2150 | 2200) ;; *) die 2 "cible $target MHz refusée : 2050, 2100, 2150 ou 2200" ;; esac
+    ((target <= LIM[gpu_mhz_max])) || die 2 "cible $target MHz au-dessus de la limite ${LIM[gpu_mhz_max]} MHz"
+    need_stage guard
+    need_vrm
+    confirm "Monter le plafond GPU à $target MHz (courbe de tension de référence, $GOV_UNIT redémarré) ?
+Ensuite : bc250-tune validate --stage gpu, en jouant." || return 3
+    stage_begin gpu
+    rec_file "$GOV_CONF_REL" || return 1
+    rec_post restart-governor
+    rec_unit "$GOV_UNIT"
+    gov_kernel_methods || return 1
+    out="$(py govcfg.py set-gpu "$(p "$GOV_CONF_REL")" "$target" "${LIM[gpu_vdd_stop_mv]}" "${LIM[gpu_mhz_max]}")" || return 1
+    say "$out"
+    gov_restart_checked || return 1
+    gov_set_range 1000 "$target"
+    stage_finish "target=$target"
+    say "Si un greffon (par exemple « BC-250 Performance ») règle la plage à chaque démarrage,"
+    say "mettez aussi son profil à $target MHz, sinon il redescend à 2000 MHz."
+}
+
+apply_govcurve() {
+    local spec=${1:-} rmax=${2:-0} out top
+    [[ -n $spec ]] || die 2 "usage : bc250-tune apply govcurve \"<MHz>:<mV> ...\" [MHz max], par exemple \"2000:910 2100:960\""
+    is_int "$rmax" || die 2 "fréquence maximale entière attendue"
+    need_stage guard
+    need_vrm
+    # Contrôle à blanc sur une copie : rien n'est demandé pour une courbe refusée.
+    local tmp
+    tmp="$(mktemp)" || return 1
+    cp -- "$(p "$GOV_CONF_REL")" "$tmp"
+    if ! out="$(py govcfg.py set-curve "$tmp" "$spec" "$rmax" "${LIM[gpu_vdd_stop_mv]}" "${LIM[gpu_mhz_max]}" 2>&1)"; then
+        rm -f -- "$tmp"
+        die 2 "${out#govcfg: }"
+    fi
+    rm -f -- "$tmp"
+    top=${out%% *}
+    top=${top#max=}
+    confirm "Remplacer la courbe du gouverneur par ${out#* points=} (plafond $top MHz, $GOV_UNIT redémarré$(mastag_kernel && echo ', mode noyau'))?
+Ensuite : bc250-tune validate --stage govcurve, en jouant." || return 3
+    stage_begin govcurve
+    rec_file "$GOV_CONF_REL" || return 1
+    rec_unit "$GOV_UNIT"
+    rec_post restart-governor
+    gov_kernel_methods || return 1
+    out="$(py govcfg.py set-curve "$(p "$GOV_CONF_REL")" "$spec" "$rmax" "${LIM[gpu_vdd_stop_mv]}" "${LIM[gpu_mhz_max]}")" || return 1
+    say "$out"
+    gov_restart_checked || return 1
+    gov_set_range 1000 "$top"
+    stage_finish "$out"
+    say "Si un greffon règle la plage à chaque démarrage, mettez aussi son profil à $top MHz."
+}
+
+apply_fan() {
+    local ch=${1:-2} hw orig
+    need_safe_install
+    hw="$(fan_hwmon "$ch")" || die 5 "aucune sortie PWM $ch du pilote nct6687"
+    orig="$(read_val "$hw/pwm${ch}_enable")" || die 5 "mode de la sortie PWM $ch illisible"
+    confirm "Piloter le ventilateur (sortie PWM $ch) par la courbe de bc250-tune ($FAN_UNIT) ?
+Au plus bas $((FAN_PWM_MIN * 100 / 255)) %, 100 % dès $FAN_FULL_C °C ; mode d'origine ($orig) rendu à l'arrêt du service." || return 3
+    stage_begin fan
+    printf '%s\n%s\n' "$ch" "$orig" >"$CUR_DIR/pwm-orig"
+    rec_unit "$FAN_UNIT"
+    if ! grep -qsx -- nct6687 "$(p /etc/modules-load.d)"/*.conf "$(p /usr/lib/modules-load.d)"/*.conf; then
+        put_file /etc/modules-load.d/bc250-tune-fan.conf 0644 "# bc250-tune : pilote du ventilateur (nct6687)
+nct6687
+" || return 1
+    fi
+    put_file "/etc/systemd/system/$FAN_UNIT" 0644 \
+        "$(unit_text "BC250-Tune : courbe du ventilateur" "fan-loop $ch" "After=systemd-modules-load.service" simple \
+            "ExecStopPost=$SELF fan-release")"$'\n' || return 1
+    rec_post daemon-reload
+    rec_post fan-release
+    sysd daemon-reload
+    sysd enable --now "$FAN_UNIT" || return 1
+    stage_finish "pwm$ch"
+}
+
+apply_cpu() {
+    local freq=${1:-} scale=${2:-} tmax out errs
+    is_int "$freq" && is_int "$scale" || die 2 "usage : bc250-tune apply cpu <MHz> <décalage>, par exemple 3500 -34"
+    ((freq <= LIM[cpu_mhz_max])) || die 2 "fréquence $freq MHz au-dessus de la limite ${LIM[cpu_mhz_max]} MHz"
+    # Le SMU bride 5 °C sous le seuil d'arrêt : sinon, sous charge, il régule Tctl pile sur la
+    # limite et chaque essai (ou la surveillance) s'arrête alors que tout va bien.
+    tmax=$((LIM[cpu_tctl_stop_c] - 5))
+    ((tmax > 90)) && tmax=90
+    errs="$(py smu.py check-cpu "$freq" "$scale" "$tmax" "${LIM[cpu_vdd_stop_mv]}")" || die 2 "refus : $errs"
+    need_stage guard
+    need_vrm
+    need_safe_install
+    case "$(dcbtc_state)" in
+    activé*) die 5 "option BIOS « CPU DC BTC » $(dcbtc_state) : remettez-la sur Auto avant tout réglage CPU (docs/BIOS.md)." ;;
+    illisible) warn "état de l'option BIOS DC BTC illisible : vérifiez-la dans le BIOS" ;;
+    esac
+    confirm "Appliquer CPU $freq MHz, décalage $scale (tension prévue $(py smu.py predict "$freq" "$scale") mV), limite $tmax °C ?
+Le gouverneur GPU est arrêté quelques secondes pendant l'écriture." || return 3
+    stage_begin cpu
+    unit_file_exists "$SMUOC_UNIT" && rec_unit "$SMUOC_UNIT"
+    rec_unit bc250-tune-cpu.service
+    put_file "$CPU_CONF_REL" 0644 "freq=$freq
+scale=$scale
+tmax=$tmax
+validated=0
+" || return 1
+    put_file /etc/systemd/system/bc250-tune-cpu.service 0644 \
+        "$(unit_text "BC250-Tune : réglage CPU validé (SMU)" cpu-boot "After=bc250-tune-boot.service bc250-tune-cores.service
+Before=$GOV_UNIT
+ConditionPathExists=$CPU_CONF_REL")"$'\n' || return 1
+    rec_post daemon-reload
+    rec_post smu-cpu-defaults
+    if unit_file_exists "$SMUOC_UNIT" && unit_is_enabled "$SMUOC_UNIT"; then
+        sysd disable "$SMUOC_UNIT"
+    fi
+    sysd daemon-reload
+    sysd enable bc250-tune-cpu.service || return 1
+    gov_pause
+    out="$(py smu.py cpu-apply "$freq" "$scale" "$tmax" "${LIM[cpu_vdd_stop_mv]}")"
+    local rc=$?
+    gov_resume
+    ((rc == 0)) || return 1
+    say "$out"
+    # Nouveau réglage : la surveillance doit pouvoir le remettre d'origine, même si elle l'a déjà
+    # fait pour le précédent depuis le démarrage.
+    rm -f -- "$RUNDIR/cpu-reverted"
+    stage_finish "freq=$freq scale=$scale tmax=$tmax"
+    say "Appliqué en direct. Il ne sera réappliqué au démarrage qu'après un essai réussi :"
+    say "  sudo bc250-tune validate --stage cpu --load cpu"
+}
+
+apply_cores() {
+    local out rc
+    need_stage guard
+    need_vrm
+    need_safe_install
+    confirm "Débloquer les 2 cœurs cachés (masque 0x77 -> 0xFF) ?
+Ils peuvent être défectueux. Après le redémarrage à chaud, testez chaque cœur :
+  sudo bc250-tune validate --stage cores --load core:N   (N = 0 à 7), puis --load cpu
+En cas de gel : coupure secteur de 60 s (retour à 6 cœurs) ; l'étage est défait au démarrage suivant." || return 3
+    stage_begin cores
+    rec_file "$GOV_CONF_REL" || return 1
+    rec_unit bc250-tune-cores.service
+    put_file /etc/systemd/system/bc250-tune-cores.service 0644 \
+        "$(unit_text "BC250-Tune : réarme le masque des 8 cœurs après un démarrage à froid" cores-boot "After=bc250-tune-boot.service
+Before=$GOV_UNIT bc250-tune-cpu.service $SMUOC_UNIT")"$'\n' || return 1
+    rec_post daemon-reload
+    rec_post restart-governor
+    sysd daemon-reload
+    sysd enable bc250-tune-cores.service || return 1
+    gov_pause
+    out="$(py smu.py unlock-cores)"
+    rc=$?
+    gov_resume
+    say "$out"
+    ((rc == 0)) || return 1
+    stage_finish ""
+    if [[ -w $(p "$CPU_CONF_REL") ]] && grep -q '^validated=1' "$(p "$CPU_CONF_REL")"; then
+        sed -i 's/^validated=.*/validated=0/' "$(p "$CPU_CONF_REL")"
+        say "Le réglage CPU validé à 6 cœurs ne l'est plus : revalidez-le à 8 cœurs (validate --stage cpu --load cpu)."
+    fi
+    say "Redémarrez à chaud (sudo reboot) : 16 fils sont attendus. Le script ne redémarre jamais seul."
+    say "Ensuite, chaque cœur : sudo bc250-tune validate --stage cores --load core:N (N = 0 à 7),"
+    say "puis tous ensemble : sudo bc250-tune validate --stage cores --load cpu."
+    say "Le masque n'est réarmé après un démarrage à froid qu'une fois ces neuf essais réussis."
+}
+
+apply_vram() {
+    local size=${1:-} out
+    is_int "$size" || die 2 "usage : bc250-tune apply vram <Mio> (512, 1024, 4096, 6144 ou 8192)"
+    case $size in 512 | 1024 | 4096 | 6144 | 8192) ;; 2048) die 2 "2048 Mio empêche Linux de démarrer sur cette carte : refus" ;; *) die 2 "taille $size refusée : 512, 1024, 4096, 6144 ou 8192" ;; esac
+    confirm "Écrire une réserve vidéo de $size Mio dans la CMOS (effet au prochain démarrage) ?" || return 3
+    stage_begin vram
+    rec_post cmos-restore
+    out="$(py memcfg.py set-uma "$size" "$CUR_DIR/cmos.bak")" || return 1
+    say "$out"
+    stage_finish "size=$size"
+}
+
+# ---------------------------------------------------------------------------
+# Commandes
+# ---------------------------------------------------------------------------
+
+cmd_apply() {
+    local s=${1:-}
+    if [[ -z $s ]]; then
+        say "Étages, dans l'ordre conseillé : ${STAGES[*]}"
+        say "Usage : bc250-tune apply <étage> [paramètres] [--yes]"
+        return 0
+    fi
+    is_stage "$s" || die 2 "étage inconnu : $s"
+    shift
+    if [[ $s == fan ]]; then
+        FAN_CH=${1:-2}
+        [[ $FAN_CH =~ ^[1-8]$ ]] || die 2 "sortie PWM 1 à 8 attendue : $FAN_CH"
+    fi
+    require_bc250
+    require_root
+    LOG_ENABLED=1
+    load_limits
+    hw_scan
+    mkdir -p -- "$STATE" || die 1 "impossible de créer $STATE"
+    stage_applied "$s" && die 2 "l'étage $s est déjà appliqué (bc250-tune rollback $s pour revenir en arrière)"
+    if ! stage_blockers "$s"; then
+        die 5 "étage $s impossible : ${STAGE_BLOCKERS% ; }"
+    fi
+    local fn="apply_${s//-/_}" rc
+    "$fn" "$@"
+    rc=$?
+    if ((rc == 3)); then
+        return 0
+    elif ((rc != 0)); then
+        trap '' INT TERM HUP
+        [[ -n $CUR_STAGE ]] && stage_pending "$CUR_STAGE" && stage_abort
+        die 1 "étage $s non appliqué"
+    fi
+    say "Étage $s appliqué. Retour arrière : sudo bc250-tune rollback $s"
+}
+
+cmd_rollback() {
+    local target=${1:-} s rc=0
+    local -a order=()
+    require_root
+    LOG_ENABLED=1
+    # Étages restés incomplets : défaits d'abord, ils ont été commencés les derniers.
+    local -a pend=()
+    for s in "${STAGES[@]}"; do stage_pending "$s" && pend+=("$s"); done
+    if ((${#pend[@]})); then
+        if [[ -z $target ]]; then target=${pend[0]}; fi
+        for s in "${pend[@]}"; do
+            [[ $target == --all || $target == "$s" ]] || continue
+            owner_alive "$(stage_dir "$s")/pending" && die 2 "l'étage $s est en cours d'application dans un autre terminal"
+            confirm "L'application de l'étage $s n'a pas fini. La défaire ?" || return 0
+            trap '' INT TERM HUP
+            if is_risky "$s"; then lock_actions 60 || die 1 "une autre action de bc250-tune est en cours : réessayez ensuite"; fi
+            undo_pending "$s" || return 1
+            say "Étage $s : état d'avant rétabli."
+            unlock_actions
+            [[ $target == "$s" ]] && return 0
+        done
+    fi
+    if [[ $target == --all ]]; then
+        [[ -s $STATE/stack ]] || { say "Aucun étage appliqué."; return 0; }
+        confirm "Défaire tous les étages appliqués ($(tac "$STATE/stack" | tr '\n' ' '))?" || return 0
+        trap '' INT TERM HUP
+        mapfile -t order < <(tac "$STATE/stack")
+        for s in "${order[@]}"; do
+            if ! stage_applied "$s"; then
+                stack_remove "$s"
+            elif [[ $s == guard ]] && risky_applied >/dev/null; then
+                warn "surveillance gardée : l'étage $(risky_applied) n'a pas pu être défait"
+                rc=1
+            else
+                rollback_stage "$s" || rc=1
+            fi
+        done
+        return $rc
+    fi
+    if [[ -z $target ]]; then
+        [[ -s $STATE/stack ]] || { say "Aucun étage appliqué."; return 0; }
+        target="$(tail -n1 "$STATE/stack")"
+    fi
+    is_stage "$target" || die 2 "étage inconnu : $target"
+    stage_applied "$target" || die 2 "l'étage $target n'est pas appliqué"
+    if [[ $target == guard ]] && s="$(risky_applied)"; then
+        die 2 "défaites d'abord l'étage $s : la surveillance doit rester tant qu'il est appliqué"
+    fi
+    local deps
+    deps="$(later_sharing "$target" | awk '!seen[$0]++' | tr '\n' ' ')"
+    if [[ -n $deps ]]; then
+        confirm "Défaire l'étage $target ? Les étages ${deps% } partagent un fichier avec lui et seront défaits d'abord." || return 0
+        ROLLBACK_CASCADE=1
+    else
+        confirm "Défaire l'étage $target ?" || return 0
+    fi
+    # Interrompu au milieu, un retour laisserait par exemple le gouverneur arrêté.
+    trap '' INT TERM HUP
+    rollback_stage "$target"
+}
+
+print_sensor() {
+    local label=$1 key=$2 unit=$3 kind=$4 v
+    if v="$(read_val "${SEN[$key]:-}")"; then
+        case $kind in
+        milli) say "  $label : $(milli "$v") $unit" ;;
+        micro) say "  $label : $((v / 1000000)) $unit" ;;
+        *) say "  $label : $v $unit" ;;
+        esac
+    else
+        say "  $label : absent"
+    fi
+}
+
+cmd_check() {
+    local board bios kernel n v s k gov_out
+    board="$(read_text "$(p /sys/class/dmi/id/board_name)" || echo '?')"
+    bios="$(read_text "$(p /sys/class/dmi/id/bios_version)" || echo '?')"
+    say "bc250-tune $VERSION — diagnostic en lecture seule"
+    say ""
+    say "Carte : $board ; BIOS : $bios"
+    if ! is_bc250; then
+        say "Ce n'est pas une AMD BC-250 : aucun réglage ne sera proposé."
+        return 3
+    fi
+    load_limits
+    hw_scan
+    if meimei_bios; then
+        say "  pilotes MeiMeiDXEv3 présents (BIOS modifié) : ACPI du BIOS $(efivar_nonzero MeiMeiDXEv3AcpiVar && echo activée || echo désactivée), SMU patché $(efivar_nonzero MeiMeiDXEv3SmuPatchVar && echo oui || echo non)"
+    fi
+    kernel="$(read_text "$(p /proc/sys/kernel/osrelease)" || echo '?')"
+    say "Noyau : $kernel$(mastag_kernel && echo ' (noyau BC-250 de MastaG)')"
+    if mastag_kernel; then
+        v="$(fallback_kernels | tr '\n' ' ')"
+        if [[ -n $v ]]; then
+            say "  noyau de secours au menu du chargeur : ${v% }"
+        else
+            say "  attention : aucun autre noyau installé ; gardez le noyau d'origine comme entrée de secours"
+        fi
+        mastag_repo_first && say "  attention : [bc250-cachyos] est avant les dépôts CachyOS dans pacman.conf : la Mesa patchée remplacera celle de CachyOS à la prochaine mise à jour (mettez-le en dernier)"
+    fi
+    n="$(online_threads)"
+    say "Fils CPU en ligne : $n ($((n / 2)) cœurs)"
+    if v="$(extra_cu_reason)"; then say "CU du GPU : plus de 24 actifs ($v) : étage gpu refusé"; else say "CU du GPU : 24 (ou nombre non lisible)"; fi
+    v="$(read_text "$(p /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver)" || echo 'aucun (tables ACPI absentes)')"
+    say "Pilote cpufreq : $v"
+    v="$(read_text "$(p /sys/devices/system/cpu/cpuidle/current_driver)" || echo '?')"
+    k="$(idle_state_names)"
+    say "Pilote cpuidle : $v${k:+ (états : $k)}"
+    # L'état C3 fige cette carte (retiré de bc250-acpi-fix 1.1.1), mais les tables injectées par le
+    # BIOS MeiMeiDXEv3 le publient encore.
+    if [[ " $k " == *" C3 "* ]]; then
+        v="$(cmdline_value processor.max_cstate)"
+        if ! is_int "$v" || ((v > 2)); then
+            say "  attention : l'état de repos C3 est publié$(efivar_nonzero MeiMeiDXEv3AcpiVar && echo ' par les tables ACPI du BIOS MeiMeiDXEv3') ; il fige cette carte : ajoutez processor.max_cstate=2 à la ligne de commande du noyau (docs/BIOS.md)"
+        fi
+    fi
+    for s in "$(p /sys/class/drm)"/card*/device/mem_info_vram_total; do
+        v="$(read_val "$s")" && say "Réserve vidéo : $((v / 1048576)) Mio"
+        v="$(read_val "${s%vram_total}gtt_total")" && say "GTT : $((v / 1048576)) Mio"
+        break
+    done
+    v="$(read_text "$(p /proc/cmdline)" || true)"
+    [[ " $v " == *" mitigations=off "* ]] && say "Atténuations CPU : désactivées (mitigations=off)"
+    [[ " $v " == *"amdgpu.sched_policy=2"* ]] && say "Paramètres Kyty amdgpu : présents"
+    # nullglob est actif : un dossier vide donne une liste vide (un « ls » sans argument réussirait).
+    if [[ -d $(p /sys/class/iommu) ]]; then
+        iommu_units=("$(p /sys/class/iommu)"/*)
+        ((${#iommu_units[@]})) && say "IOMMU : active (à désactiver dans le BIOS)" || say "IOMMU : inactive"
+    fi
+    say "Option BIOS DC BTC : $(dcbtc_state)"
+    [[ -e $(p /dev/ntsync) ]] && say "NTSync : présent" || say "NTSync : absent"
+    say ""
+    say "Services :"
+    for s in "$GOV_UNIT" "$SMUOC_UNIT" "$SCX_UNIT" kyty-lodhw.service bc250-tune-guard.service bc250-tune-cpu.service bc250-tune-cores.service "$FAN_UNIT" "${OTHER_FAN_UNITS[@]}"; do
+        if unit_file_exists "$s" || unit_is_active "$s"; then
+            say "  $s : $(unit_is_active "$s" && echo actif || echo inactif), $(unit_is_enabled "$s" && echo 'activé au démarrage' || echo 'non activé')"
+        fi
+    done
+    if [[ -r $(p "$GOV_CONF_REL") ]]; then
+        gov_out="$(py govcfg.py show "$(p "$GOV_CONF_REL")" 2>&1)" && {
+            say "Gouverneur GPU : $(grep -E '^(min|max|throttling|fix_freq)=' <<<"$gov_out" | tr '\n' ' ')"
+            say "  courbe : $(sed -n 's/^points=//p' <<<"$gov_out")"
+            v=""
+            for k in set_method method fix_metrics temp_read; do v+="$(sed -n "s/^$k=//p" <<<"$gov_out") "; done
+            say "  méthodes (set-method, method, fix-metrics, temp-read) : ${v% }"
+            if mastag_kernel && [[ ${v% } != "kernel kernel false sysfs" ]]; then
+                say "  attention : sur le noyau de MastaG, conseillé : kernel kernel false sysfs (apply gpu ou govcurve le règle)"
+            elif ! mastag_kernel && [[ " $v " == *" kernel "* ]]; then
+                say "  attention : mode noyau sans le noyau de MastaG : gpu_busy_percent n'y est pas juste, remettez set-method = smu et method = busy-flag"
+            fi
+        }
+        v="$(py govcfg.py check "$(p "$GOV_CONF_REL")" "${LIM[gpu_vdd_stop_mv]}" "${LIM[gpu_mhz_max]}")" || say "  hors limites : $(tr '\n' ';' <<<"$v")"
+    fi
+    if [[ -r $(p /etc/bc250-smu-oc.conf) ]]; then
+        say "bc250-smu-oc : $(grep -E '^(frequency|scale|max_temperature)' "$(p /etc/bc250-smu-oc.conf)" | tr -d ' ' | tr '\n' ' ')"
+    fi
+    say ""
+    say "Capteurs :"
+    print_sensor "GPU edge" gpu_edge °C milli
+    print_sensor "GPU vddgfx" gpu_vdd mV raw
+    print_sensor "Puissance puce (PPT)" gpu_ppt W micro
+    print_sensor "CPU Tctl" cpu_tctl °C milli
+    print_sensor "SSD" nvme °C milli
+    print_sensor "12 V d'entrée" vin mV raw
+    print_sensor "VRM CPU" vrm_cpu_t °C milli
+    print_sensor "VRM GPU" vrm_gpu_t °C milli
+    print_sensor "Ventilateur" fan tr/min raw
+    have_vrm || say "  => sans bc250_vrm, les étages gpu, cpu et cores sont refusés."
+    say ""
+    say "Étages appliqués :"
+    local any=0
+    for s in "${STAGES[@]}"; do
+        stage_applied "$s" && { say "  $s ($(sed -n 's/^params=//p' "$(stage_dir "$s")/applied"))"; any=1; }
+    done
+    ((any)) || say "  aucun"
+    for s in "${STAGES[@]}"; do
+        stage_pending "$s" && say "  $s : application interrompue (sudo bc250-tune rollback $s)"
+    done
+    [[ -e $STATE/trial-in-progress ]] && say "Un essai est marqué « en cours » : $(cat "$STATE/trial-in-progress")"
+    return 0
+}
+
+cmd_plan() {
+    local s
+    require_bc250
+    load_limits
+    hw_scan
+    say "bc250-tune $VERSION — plan (rien n'est modifié)"
+    say ""
+    for s in "${STAGES[@]}"; do
+        if stage_applied "$s"; then
+            say "[appliqué] $s"
+        elif stage_blockers "$s"; then
+            say "[possible] $s"
+        else
+            say "[bloqué]   $s — ${STAGE_BLOCKERS% ; }"
+        fi
+        stage_text "$s" | sed 's/^/    /'
+        say ""
+    done
+    say "Hors script (à faire à la main, voir docs/) :"
+    say "  - BIOS : IOMMU désactivé, ventilateur « Full Speed » pendant les essais (docs/BIOS.md)"
+    say "  - mitigations=off : option de sécurité, jamais par défaut (docs/ETAGES.md)"
+    say "  - voie B : noyau et Mesa de MastaG, 40 CU (docs/ETAGES.md)"
+    say "  - flash d'un BIOS modifié : empreintes vérifiées, sauvegarde lue deux fois (docs/BIOS.md)"
+    say ""
+    say "Limites en vigueur : GPU ${LIM[gpu_edge_stop_c]} °C, CPU ${LIM[cpu_tctl_stop_c]} °C, SSD ${LIM[nvme_stop_c]} °C, VRM ≤ ${LIM[vrm_stop_c]} °C,"
+    say "  12 V ≥ ${LIM[vin_stop_mv]} mV, CPU+GPU ≤ ${LIM[power_stop_w]} W, GPU ≤ ${LIM[gpu_vdd_stop_mv]} mV / ${LIM[gpu_mhz_max]} MHz, CPU ≤ ${LIM[cpu_vdd_stop_mv]} mV / ${LIM[cpu_mhz_max]} MHz"
+}
+
+cmd_status() {
+    local s
+    say "bc250-tune $VERSION — état"
+    for s in "${STAGES[@]}"; do
+        if stage_applied "$s"; then
+            say "  $s : appliqué le $(sed -n 's/^date=//p' "$(stage_dir "$s")/applied") $(sed -n 's/^params=//p' "$(stage_dir "$s")/applied")"
+        elif stage_pending "$s"; then
+            say "  $s : application interrompue (sudo bc250-tune rollback $s)"
+        fi
+    done
+    if [[ -r $(p "$CPU_CONF_REL") ]]; then
+        grep -q '^validated=1' "$(p "$CPU_CONF_REL")" && say "  réglage CPU : validé (réappliqué au démarrage)" || say "  réglage CPU : non validé (pas réappliqué au démarrage)"
+    fi
+    say "  surveillance : $(unit_is_active bc250-tune-guard.service && echo active || echo inactive)"
+    [[ -e $STATE/trial-in-progress ]] && say "  essai en cours : $(cat "$STATE/trial-in-progress")"
+    [[ -e $STATE/guard-tripped ]] && say "  dernier déclenchement de la surveillance : $(cat "$STATE/guard-tripped")"
+    [[ -e $STATE/last-validation ]] && say "  dernier essai : $(cat "$STATE/last-validation")"
+    if [[ -r $LOGFILE ]]; then
+        say "Journal ($LOGFILE), 5 dernières lignes :"
+        tail -n5 -- "$LOGFILE" | sed 's/^/  /'
+    fi
+    return 0
+}
+
+# --- validate ---------------------------------------------------------------
+
+LOAD_PID=""
+V_STAGE=""
+V_NOROLLBACK=0
+
+# Ensembles de fils d'un même cœur (« 3,11 »), dans l'ordre des fils en ligne. core:N désigne le
+# N-ième ensemble : la numérotation des fils n'a pas à suivre celle des cœurs.
+core_sets() {
+    local list part a b c sib
+    local -a cpus=() parts=()
+    local -A seen=()
+    list="$(read_text "$(p /sys/devices/system/cpu/online)" || true)"
+    IFS=, read -ra parts <<<"$list"
+    for part in "${parts[@]}"; do
+        if [[ $part == *-* ]]; then
+            a=${part%-*} b=${part#*-}
+            is_int "$a" && is_int "$b" || continue
+            for ((c = a; c <= b; c++)); do cpus+=("$c"); done
+        elif is_int "$part"; then
+            cpus+=("$part")
+        fi
+    done
+    for c in "${cpus[@]}"; do
+        sib="$(read_text "$(p "/sys/devices/system/cpu/cpu$c/topology/thread_siblings_list")" || true)"
+        [[ -n $sib && -z ${seen[$sib]:-} ]] || continue
+        seen[$sib]=1
+        printf '%s\n' "$sib"
+    done
+}
+
+stop_load() {
+    [[ -n $LOAD_PID ]] || return 0
+    kill -TERM -- "-$LOAD_PID" 2>/dev/null || kill -TERM "$LOAD_PID" 2>/dev/null
+    wait "$LOAD_PID" 2>/dev/null
+    LOAD_PID=""
+    rm -f -- "$STATE/load.pgid"
+}
+
+start_load() {
+    local load=$1 cycle=$2 secs=$3 method cpus count
+    local -a methods=(matrixprod fft int128 jmp) cmd sets
+    method=${methods[$(((cycle - 1) % 4))]}
+    case $load in
+    none) return 0 ;;
+    cpu) cmd=(stress-ng --cpu 0 --cpu-method "$method" --verify --timeout "${secs}s" --metrics-brief) ;;
+    core:*)
+        mapfile -t sets < <(core_sets)
+        cpus=${sets[${load#core:}]:-}
+        [[ -n $cpus ]] || validate_fail "cœur ${load#core:} introuvable (${#sets[@]} cœurs en ligne)"
+        count="$(count_cpulist "$cpus")"
+        cmd=(stress-ng --cpu "$count" --taskset "$cpus" --cpu-method "$method" --verify --timeout "${secs}s" --metrics-brief)
+        ;;
+    esac
+    [[ $TEST == 1 ]] && cmd=(sleep "$((secs + 30))")
+    setsid "${cmd[@]}" >>"$STATE/load.out" 2>&1 &
+    LOAD_PID=$!
+    # La surveillance arrête cette charge si l'essai disparaît (processus tué) ou au premier dépassement.
+    printf '%s\n' "$LOAD_PID" >"$STATE/load.pgid"
+    [[ $TEST == 1 ]] && printf '%s\n' "$LOAD_PID" >"$ROOT/load.pid"
+    log charge "${cmd[*]}"
+}
+
+# Un réglage qui vient d'échouer ne revient plus aux démarrages suivants sans un nouvel essai.
+unvalidate() {
+    local s=$1 dir conf
+    stage_applied "$s" || return 0
+    dir="$(stage_dir "$s")"
+    conf="$(p "$CPU_CONF_REL")"
+    if [[ $s == cpu ]]; then
+        [[ -w $conf ]] && grep -q '^validated=1' "$conf" || return 0
+        sed -i 's/^validated=.*/validated=0/' "$conf"
+        to_disk "$conf"
+    else
+        [[ -e $dir/validated || -e $dir/all-ok || -e $dir/cores-ok ]] || return 0
+        rm -f -- "$dir/validated" "$dir/all-ok" "$dir/cores-ok"
+        to_disk "$dir"
+    fi
+    log non-valide "$s"
+    say "Étage $s : validation retirée, il faudra un nouvel essai."
+}
+
+# Échec qu'aucun étage risqué ne porte : tous ceux qui étaient en place sont en cause.
+unvalidate_all() {
+    local s
+    for s in "${RISKY_STAGES[@]}"; do unvalidate "$s"; done
+}
+
+validate_fail() {
+    local why=$1 code=${2:-10}
+    trap '' INT TERM HUP
+    stop_load
+    say ""
+    say "ARRÊT DE L'ESSAI : $why"
+    log echec "${V_STAGE:--} : $why"
+    printf '%s ÉCHEC %s : %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "${V_STAGE:--}" "$why" >"$STATE/last-validation"
+    if is_risky "${V_STAGE:--}"; then
+        unvalidate "$V_STAGE"
+    elif ((code != 130)); then
+        unvalidate_all
+    fi
+    if [[ -n $V_STAGE && $V_NOROLLBACK == 0 ]] && stage_applied "$V_STAGE"; then
+        say "Retour automatique à l'état d'avant l'étage $V_STAGE."
+        ASSUME_YES=1
+        rollback_stage "$V_STAGE"
+        [[ $V_STAGE == cores ]] && say "Coupez le courant 60 s pour revenir à 6 cœurs : le masque reste à 0xFF jusque-là."
+    fi
+    rm -f -- "$STATE/trial-in-progress" "$STATE/validate.pid"
+    exit "$code"
+}
+
+# Charge du GPU pendant l'essai d'une courbe. Une mesure absente ne compte jamais comme du travail.
+GPU_TOP=0
+GPU_READS=0
+GPU_BUSY=0
+GPU_W_SUM=0
+gpu_load_note() {
+    local hz
+    GPU_READS=$((GPU_READS + 1))
+    GPU_W_SUM=$((GPU_W_SUM + GPU_UW / 1000000))
+    hz="$(read_val "${SEN[gpu_freq]:-}")" || return 0
+    track_max gpu_freq "$hz"
+    ((GPU_TOP > 0 && GPU_UW >= GPU_BUSY_MIN_W * 1000000 &&
+        hz >= GPU_TOP * 10000 * GPU_BUSY_MIN_MHZ_PCT)) && GPU_BUSY=$((GPU_BUSY + 1))
+    return 0
+}
+gpu_worked() { ((GPU_READS > 0 && GPU_BUSY * 100 >= GPU_READS * GPU_BUSY_MIN_SHARE)); }
+gpu_load_text() {
+    ((GPU_READS > 0)) || return 0
+    printf 'GPU au plafond (%s MHz) et chargé %s %% du temps, %s W en moyenne' \
+        "$GPU_TOP" $((GPU_BUSY * 100 / GPU_READS)) $((GPU_W_SUM / GPU_READS))
+    if [[ -n ${MAXV[gpu_freq]:-} ]]; then
+        printf ', %s MHz au plus' $((MAXV[gpu_freq] / 1000000))
+    else
+        printf ', fréquence illisible'
+    fi
+}
+
+monitor() {
+    local ms=$1 phase=$2 interval=$3 n i line rc
+    n=$((ms / interval))
+    ((n < 1)) && n=1
+    for ((i = 0; i < n; i++)); do
+        sample "$phase" || validate_fail "$REASON"
+        [[ -n $WARNINGS && $((i % 30)) == 0 ]] && say "  alerte : ${WARNINGS% ; }"
+        if line="$(klog_bad)"; then
+            validate_fail "message du noyau : $line"
+        fi
+        [[ $phase == charge ]] && case $V_STAGE in gpu | govcurve) gpu_load_note ;; esac
+        if [[ -n $LOAD_PID ]] && ! kill -0 "$LOAD_PID" 2>/dev/null; then
+            wait "$LOAD_PID"
+            rc=$?
+            LOAD_PID=""
+            rm -f -- "$STATE/load.pgid"
+            ((rc != 0)) && validate_fail "la charge s'est arrêtée en erreur (code $rc) : calcul faux possible"
+        fi
+        sleep "$(printf '%d.%03d' $((interval / 1000)) $((interval % 1000)))"
+    done
+}
+
+# Note l'essai réussi d'un étage risqué ; seul un essai complet (durée minimale, bonne charge)
+# autorise la réapplication au démarrage.
+mark_validated() {
+    local load=$1 full=$2 dir sets n missing=0 sib
+    dir="$(stage_dir "$V_STAGE")"
+    if ((full == 0)); then
+        say "Essai plus court que $VALID_MIN_CYCLES cycles de $VALID_MIN_LOAD_S s : étage $V_STAGE NON marqué validé."
+        return 0
+    fi
+    case $V_STAGE in
+    gpu | govcurve)
+        if ! gpu_worked; then
+            say "Étage $V_STAGE NON validé : $(gpu_load_text)."
+            say "  Il faut au moins $GPU_BUSY_MIN_SHARE % du temps de charge à $GPU_TOP MHz et $GPU_BUSY_MIN_W W ou plus : relancez l'essai avec un jeu exigeant, et vérifiez qu'aucun greffon n'abaisse le plafond."
+            return 0
+        fi
+        : >"$dir/validated"
+        to_disk "$dir/validated" "$dir"
+        say "Étage $V_STAGE validé : la configuration du gouverneur est gardée aux démarrages suivants."
+        ;;
+    cpu)
+        if [[ $load != cpu ]]; then
+            say "Réglage CPU NON marqué validé : il faut --load cpu."
+        elif [[ -w $(p "$CPU_CONF_REL") ]]; then
+            sed -i 's/^validated=.*/validated=1/' "$(p "$CPU_CONF_REL")"
+            to_disk "$(p "$CPU_CONF_REL")"
+            say "Réglage CPU marqué validé : il sera réappliqué à chaque démarrage."
+        fi
+        ;;
+    cores)
+        n="$(online_threads)"
+        if ((n < 16)); then
+            say "Seulement $n fils en ligne : redémarrez à chaud avant de tester les cœurs. Rien n'est noté."
+            return 0
+        fi
+        mapfile -t sets < <(core_sets)
+        case $load in
+        cpu) : >"$dir/all-ok" ;;
+        core:*) printf '%s\n' "${sets[${load#core:}]}" >>"$dir/cores-ok" ;;
+        *) say "Charge « $load » : rien n'est noté pour les cœurs." ;;
+        esac
+        for sib in "${sets[@]}"; do
+            grep -qxF -- "$sib" "$dir/cores-ok" 2>/dev/null || missing=$((missing + 1))
+        done
+        if ((${#sets[@]} >= 8 && missing == 0)) && [[ -e $dir/all-ok ]]; then
+            : >"$dir/validated"
+            say "8 cœurs validés : le masque sera réarmé après chaque démarrage à froid."
+        else
+            say "Cœurs : $((${#sets[@]} - missing))/${#sets[@]} testés seuls$([[ -e $dir/all-ok ]] && echo ', essai de tous réussi' || echo ', essai de tous à faire (--load cpu)')."
+        fi
+        ;;
+    esac
+}
+
+cmd_validate() {
+    local load=none cycles=3 load_s=240 rest_s=60 idle_s=60 interval=1000 c vin_idle="" full=0
+    while (($#)); do
+        case $1 in
+        --stage) V_STAGE=${2:-}; shift ;;
+        --load) load=${2:-}; shift ;;
+        --cycles) cycles=${2:-}; shift ;;
+        --load-s) load_s=${2:-}; shift ;;
+        --rest-s) rest_s=${2:-}; shift ;;
+        --idle-s) idle_s=${2:-}; shift ;;
+        --interval-ms) interval=${2:-}; shift ;;
+        --no-rollback) V_NOROLLBACK=1 ;;
+        *) die 2 "option inconnue : $1" ;;
+        esac
+        shift
+    done
+    for c in "$cycles" "$load_s" "$rest_s" "$idle_s" "$interval"; do
+        is_int "$c" && ((c >= 0)) || die 2 "valeur numérique attendue : $c"
+    done
+    ((interval >= 50)) || die 2 "intervalle trop court"
+    ((interval <= 2000)) || die 2 "intervalle trop long (2000 ms au plus) : une montée de température passerait inaperçue"
+    ((load_s <= 900)) || die 2 "charge de plus de 15 min par cycle refusée (alimentation)"
+    case $load in none | cpu) ;; core:*) is_int "${load#core:}" && ((${load#core:} >= 0)) || die 2 "core:N attendu" ;; *) die 2 "charge inconnue : $load (none, cpu, core:N)" ;; esac
+    require_bc250
+    require_root
+    LOG_ENABLED=1
+    load_limits
+    hw_scan
+    hw_limits
+    [[ -n ${SEN[gpu_edge]:-} && -n ${SEN[cpu_tctl]:-} ]] || die 5 "capteurs de base absents (amdgpu edge, k10temp Tctl) : essai impossible"
+    # Un essai de cœur avec l'étage cores appliqué est un essai de cet étage : s'il gèle la carte,
+    # le démarrage suivant doit défaire l'étage.
+    if [[ -z $V_STAGE && $load == core:* ]] && stage_applied cores; then
+        V_STAGE=cores
+        say "Étage cores appliqué : cet essai est noté comme un essai de l'étage cores."
+    fi
+    if [[ -n $V_STAGE ]]; then
+        is_stage "$V_STAGE" || die 2 "étage inconnu : $V_STAGE"
+        stage_applied "$V_STAGE" || die 2 "l'étage $V_STAGE n'est pas appliqué"
+        case $V_STAGE in gpu | govcurve | cpu | cores) need_vrm ;; esac
+        case $V_STAGE in gpu | govcurve)
+            GPU_TOP="$(py govcfg.py show "$(p "$GOV_CONF_REL")" 2>/dev/null | sed -n 's/^max=//p')"
+            is_int "$GPU_TOP" || die 5 "plafond GPU illisible dans la configuration du gouverneur : essai impossible"
+            ;;
+        esac
+    fi
+    [[ $V_STAGE == cores && $load == core:* ]] && stage_applied cpu &&
+        warn "réglage CPU appliqué : un cœur peut échouer à cause du sous-voltage ; testez les cœurs à réglage d'origine"
+    have_vrm || warn "pas de capteur VRM : le 12 V et les VRM ne sont pas surveillés"
+    [[ $load == none ]] || has_cmd stress-ng || die 5 "stress-ng absent (paquet stress-ng)"
+    if [[ $load == core:* ]]; then
+        local -a sets
+        mapfile -t sets < <(core_sets)
+        ((${load#core:} < ${#sets[@]})) || die 2 "cœur ${load#core:} introuvable (${#sets[@]} cœurs en ligne, numérotés à partir de 0)"
+    fi
+    mkdir -p -- "$STATE"
+    if [[ -e $STATE/trial-in-progress ]] && owner_alive "$STATE/validate.pid"; then
+        die 2 "un autre essai est déjà en cours (bc250-tune status)"
+    fi
+    printf '%s\n' "$$" >"$STATE/validate.pid"
+    printf '%s\n' "${V_STAGE:--}" >"$STATE/trial-in-progress"
+    to_disk "$STATE/trial-in-progress" "$STATE"
+    # Interruption (Ctrl-C, fin de session SSH, arrêt) : charge arrêtée et étage défait, comme un
+    # échec. Un arrêt brutal (kill -9) est rattrapé par la surveillance, sinon au démarrage.
+    trap 'validate_fail "essai interrompu par un signal" 130' INT TERM HUP
+    trap 'stop_load' EXIT
+    klog_init
+    log essai "stage=${V_STAGE:--} load=$load cycles=$cycles load_s=$load_s rest_s=$rest_s"
+    say "Essai : étage ${V_STAGE:-aucun}, charge $load, $cycles × (${load_s} s de charge + ${rest_s} s de pause), après ${idle_s} s de repos."
+    [[ $load == none ]] && say "Charge « none » : laissez passer les ${idle_s} s de repos, puis jouez pendant les cycles ; l'essai surveille et s'arrête seul au besoin."
+    say "Repos de référence…"
+    VIN_MIN=""
+    monitor $((idle_s * 1000)) repos "$interval"
+    vin_idle=$VIN_MIN
+    for ((c = 1; c <= cycles; c++)); do
+        say "Cycle $c/$cycles : charge…"
+        start_load "$load" "$c" "$load_s"
+        VIN_MIN=""
+        monitor $((load_s * 1000)) charge "$interval"
+        stop_load
+        if [[ -n $vin_idle && -n $VIN_MIN ]] && ((vin_idle - VIN_MIN > LIM[vin_drop_warn_mv])); then
+            say "  alerte : le 12 V baisse de $((vin_idle - VIN_MIN)) mV en charge (câble ou alimentation à vérifier)"
+            log alerte "baisse 12 V $((vin_idle - VIN_MIN)) mV"
+        fi
+        say "Cycle $c/$cycles : pause…"
+        monitor $((rest_s * 1000)) pause "$interval"
+    done
+    trap - INT TERM HUP
+    rm -f -- "$STATE/trial-in-progress" "$STATE/validate.pid"
+    ((cycles >= VALID_MIN_CYCLES && load_s >= VALID_MIN_LOAD_S)) && full=1
+    [[ -n $V_STAGE ]] && mark_validated "$load" "$full"
+    local summary="GPU max $(milli "${MAXV[gpu_edge]:-0}") °C, CPU max $(milli "${MAXV[cpu_tctl]:-0}") °C"
+    [[ -n ${MAXV[vrm_gpu_t]:-} ]] && summary+=", VRM GPU max $(milli "${MAXV[vrm_gpu_t]}") °C, VRM CPU max $(milli "${MAXV[vrm_cpu_t]:-0}") °C"
+    [[ -n ${MAXV[power]:-} ]] && summary+=", puissance max $((MAXV[power] / 1000000)) W"
+    [[ -n $vin_idle ]] && summary+=", 12 V au repos $vin_idle mV"
+    ((GPU_READS > 0)) && summary+=", $(gpu_load_text)$(gpu_worked || echo ' : étage NON validé')"
+    printf '%s RÉUSSI %s : %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "${V_STAGE:--}" "$summary" >"$STATE/last-validation"
+    log reussi "${V_STAGE:--} : $summary"
+    say "ESSAI RÉUSSI : $summary"
+}
+
+# --- services ----------------------------------------------------------------
+
+# Arrête la charge d'un essai (groupe de processus noté dans load.pgid), si c'en est bien une.
+kill_trial_load() {
+    local pg comm
+    [[ -r $STATE/load.pgid ]] || return 0
+    pg="$(cat "$STATE/load.pgid")"
+    if is_int "$pg" && ((pg > 1)) && comm="$(cat "/proc/$pg/comm" 2>/dev/null)"; then
+        if [[ $comm == stress-ng* || ($TEST == 1 && $comm == sleep) ]]; then
+            kill -TERM -- "-$pg" 2>/dev/null || kill -TERM "$pg" 2>/dev/null
+            log garde "charge d'essai $pg arrêtée"
+        fi
+    fi
+    rm -f -- "$STATE/load.pgid"
+}
+
+# Essai dont le processus a disparu (kill -9, terminal fermé brutalement) : la charge tournerait
+# seule et le réglage non validé resterait en place jusqu'au redémarrage.
+guard_orphan_trial() {
+    local pid s
+    [[ -e $STATE/trial-in-progress && -r $STATE/validate.pid ]] || return 0
+    owner_alive "$STATE/validate.pid" && return 0
+    pid="$(cat "$STATE/validate.pid")"
+    kill_trial_load
+    # Une commande est en cours : l'étage est défait à la lecture suivante.
+    lock_actions 1 || return 0
+    if [[ ! -e $STATE/trial-in-progress ]] || owner_alive "$STATE/validate.pid"; then
+        unlock_actions
+        return 0
+    fi
+    s="$(cat "$STATE/trial-in-progress")"
+    log garde "essai $s abandonné (processus $pid disparu) : charge arrêtée, étage défait"
+    if [[ $s != - ]] && is_stage "$s" && stage_applied "$s"; then
+        ASSUME_YES=1
+        rollback_stage "$s" >/dev/null
+    fi
+    printf '%s ÉCHEC %s : essai abandonné (processus disparu)\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$s" >"$STATE/last-validation"
+    rm -f -- "$STATE/trial-in-progress" "$STATE/validate.pid"
+    unlock_actions
+}
+
+# Étage risqué dont l'application a été tuée : réglage jamais essayé en service, gouverneur peut-être
+# arrêté. Pendant une application, son processus est vivant et tient le verrou.
+UNDO_RETRY_AT=0
+guard_orphan_apply() {
+    local s mark
+    ((SECONDS >= UNDO_RETRY_AT)) || return 0
+    for s in "${RISKY_STAGES[@]}"; do
+        mark="$(stage_dir "$s")/pending"
+        stage_pending "$s" && ! owner_alive "$mark" || continue
+        lock_actions 1 || return 0
+        if stage_pending "$s" && ! owner_alive "$mark"; then
+            log garde "application de l'étage $s abandonnée : étage défait"
+            undo_pending "$s" 2>/dev/null || UNDO_RETRY_AT=$((SECONDS + 60))
+        fi
+        unlock_actions
+    done
+}
+
+# Dépassement qui touche le CPU : réglage CPU remis d'origine pour ce démarrage et marqué non
+# validé (pas de réapplication au démarrage suivant sans nouvel essai).
+guard_cpu_revert() {
+    local was=0
+    stage_applied cpu || return 0
+    [[ -e $RUNDIR/cpu-reverted ]] && return 0
+    case $REASON in *CPU* | *"12 V"* | *puissance* | capteur*) ;; *) return 0 ;; esac
+    # Verrou pris ailleurs : l'essai ou la commande en cours parle peut-être au SMU. Nouvel essai à
+    # la lecture suivante ; la plage GPU, elle, est réduite sans attendre.
+    lock_actions 1 || return 0
+    if ! stage_applied cpu; then
+        unlock_actions
+        return 0
+    fi
+    : >"$RUNDIR/cpu-reverted"
+    unit_is_active "$GOV_UNIT" && was=1
+    ((was)) && sysd stop "$GOV_UNIT"
+    if py smu.py cpu-defaults >/dev/null; then
+        log garde "réglage CPU remis d'origine (3500 MHz, décalage 0) après : $REASON"
+    else
+        log garde "remise d'origine du CPU impossible après : $REASON"
+    fi
+    ((was)) && sysd start "$GOV_UNIT"
+    unvalidate cpu >/dev/null
+    unlock_actions
+    return 0
+}
+
+# Première température mesurée au-dessus de sa limite d'arrêt, lue à part de sample() : celui-ci
+# s'arrête à la première raison, un capteur perdu cacherait un CPU trop chaud.
+hot_temp() {
+    local k v lim
+    for k in gpu_edge cpu_tctl vrm_cpu_t vrm_gpu_t; do
+        v="$(read_val "${SEN[$k]:-}")" || continue
+        case $k in
+        gpu_edge) lim=$((LIM[gpu_edge_stop_c] * 1000)) ;;
+        cpu_tctl) lim=$((LIM[cpu_tctl_stop_c] * 1000)) ;;
+        vrm_cpu_t) lim=${SLIM[vrm_t1]} ;;
+        vrm_gpu_t) lim=${SLIM[vrm_t2]} ;;
+        esac
+        if ((v >= lim)); then
+            printf '%s à %s °C' "$k" "$(milli "$v")"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cmd_guard() {
+    local iterations=0 interval=1000 i=0 next_trip=0 hot=0 hot_at=0 hot_ms wait_ms clamped=0 now v
+    while (($#)); do
+        case $1 in
+        --iterations) iterations=${2:-0}; shift ;;
+        --interval-ms) interval=${2:-1000}; shift ;;
+        *) die 2 "option inconnue : $1" ;;
+        esac
+        shift
+    done
+    is_int "$iterations" && is_int "$interval" && ((interval >= 50 && interval <= 2000)) || die 2 "valeurs invalides"
+    require_bc250
+    LOG_ENABLED=1
+    load_limits
+    hw_scan
+    hw_limits
+    mkdir -p -- "$STATE"
+    log garde "démarrage"
+    have_vrm || log garde "capteurs VRM absents au démarrage : nouvelle recherche toutes les 30 lectures"
+    while ((iterations == 0 || i < iterations)); do
+        i=$((i + 1))
+        # Le module bc250_vrm peut se charger après ce service.
+        if ((i % 30 == 0)) && ! have_vrm; then
+            hw_scan
+            hw_limits
+            have_vrm && log garde "capteurs VRM trouvés"
+        fi
+        guard_orphan_trial
+        guard_orphan_apply
+        if ! sample garde; then
+            kill_trial_load
+            guard_cpu_revert
+            now=$SECONDS
+            if ((now >= next_trip)); then
+                printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$REASON" >"$STATE/guard-tripped"
+                if gov_set_range 1000 1500; then
+                    clamped=1
+                    next_trip=$((now + 60))
+                    log garde "dépassement : $REASON ; plage GPU de 1000-1500 MHz demandée au gouverneur"
+                else
+                    clamped=0
+                    next_trip=$((now + 10))
+                    log garde "dépassement : $REASON ; plage GPU refusée (gouverneur arrêté ou sans réponse)"
+                fi
+            fi
+            # Dernier recours, quel que soit l'état des services : une température qui reste au-dessus
+            # de sa limite malgré la plage réduite éteint la machine.
+            if v="$(hot_temp)"; then
+                ((hot == 0)) && hot_at=$SECONDS
+                hot=$((hot + 1))
+                hot_ms=$((hot * interval))
+                (((SECONDS - hot_at) * 1000 > hot_ms)) && hot_ms=$(((SECONDS - hot_at) * 1000))
+                wait_ms=$GUARD_HOT_MS
+                if [[ $v == gpu_edge* ]] && { ((!clamped)) || ! unit_is_active "$GOV_UNIT"; }; then
+                    wait_ms=$GUARD_HOT_DEAF_MS
+                fi
+                if ((hot_ms >= wait_ms)); then
+                    log garde "$v depuis $((hot_ms / 1000)) s : arrêt de la machine"
+                    sysd poweroff
+                    return 0
+                fi
+            else
+                hot=0
+            fi
+        else
+            hot=0
+        fi
+        sleep "$(printf '%d.%03d' $((interval / 1000)) $((interval % 1000)))"
+    done
+}
+
+cmd_boot_check() {
+    local s
+    LOG_ENABLED=1
+    BOOT_CONTEXT=1
+    ASSUME_YES=1
+    mkdir -p -- "$RUNDIR"
+    if [[ -e $STATE/trial-in-progress ]]; then
+        s="$(cat "$STATE/trial-in-progress")"
+        log demarrage "essai interrompu (étage ${s}) : profil sûr"
+        : >"$RUNDIR/safe"
+        is_risky "$s" || unvalidate_all
+        if [[ $s != - ]] && is_stage "$s" && stage_applied "$s"; then
+            rollback_stage "$s"
+        fi
+        printf '%s ÉCHEC %s : essai interrompu (gel ou coupure)\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$s" >"$STATE/last-validation"
+        rm -f -- "$STATE/trial-in-progress" "$STATE/validate.pid" "$STATE/load.pgid"
+    fi
+    # Application coupée avant la fin (gel, coupure) : réglage risqué jamais essayé.
+    for s in "${RISKY_STAGES[@]}"; do
+        stage_pending "$s" || continue
+        log demarrage "application de l'étage $s interrompue : étage défait"
+        undo_pending "$s" 2>/dev/null
+    done
+    if cmdline_has bc250tune.safe; then
+        log demarrage "bc250tune.safe : profil sûr pour ce démarrage"
+        : >"$RUNDIR/safe"
+    fi
+    # Le plafond GPU vit dans la configuration du gouverneur, lue à chaque démarrage : il n'y
+    # reste qu'après un essai complet, et jamais en profil sûr. Ce service passe avant le gouverneur.
+    for s in gpu govcurve; do
+        stage_applied "$s" || continue
+        if [[ -e $RUNDIR/safe ]]; then
+            log demarrage "profil sûr : étage $s défait"
+            rollback_stage "$s"
+        elif [[ ! -e $(stage_dir "$s")/validated ]]; then
+            log demarrage "étage $s jamais validé : défait (bc250-tune apply $s puis validate --stage $s)"
+            rollback_stage "$s"
+        fi
+    done
+    return 0
+}
+
+cmd_cpu_boot() {
+    local f freq="" scale="" tmax="" validated="" k v out
+    LOG_ENABLED=1
+    stage_applied cpu || return 0
+    require_bc250
+    [[ -e $RUNDIR/safe ]] && { log cpu-boot "profil sûr : rien appliqué"; return 0; }
+    f="$(p "$CPU_CONF_REL")"
+    [[ -r $f ]] || return 0
+    while IFS='=' read -r k v; do
+        case $k in freq) freq=$v ;; scale) scale=$v ;; tmax) tmax=$v ;; validated) validated=$v ;; esac
+    done <"$f"
+    [[ $validated == 1 ]] || { log cpu-boot "réglage non validé : rien appliqué"; return 0; }
+    is_int "$freq" && is_int "$scale" && is_int "$tmax" || { log cpu-boot "fichier invalide"; return 1; }
+    load_limits
+    if out="$(py smu.py cpu-apply "$freq" "$scale" "$tmax" "${LIM[cpu_vdd_stop_mv]}")"; then
+        log cpu-boot "appliqué $freq MHz / $scale : $out"
+    else
+        log cpu-boot "échec de l'application"
+        return 1
+    fi
+}
+
+cmd_cores_boot() {
+    local n att=0
+    LOG_ENABLED=1
+    stage_applied cores || return 0
+    require_bc250
+    if [[ -e $RUNDIR/safe ]] || cmdline_has bc250tune.nocores; then
+        log cores-boot "désactivé pour ce démarrage"
+        py govcfg.py set-fix-freq "$(p "$GOV_CONF_REL")" false >/dev/null
+        return 0
+    fi
+    mkdir -p -- "$STATE"
+    n="$(online_threads)"
+    if ((n >= 16)); then
+        printf '0\n' >"$STATE/cores-attempts"
+        py govcfg.py set-fix-freq "$(p "$GOV_CONF_REL")" true >/dev/null
+        log cores-boot "16 fils en ligne"
+        return 0
+    fi
+    py govcfg.py set-fix-freq "$(p "$GOV_CONF_REL")" false >/dev/null
+    # Un cœur caché peut être défectueux : pas de réarmement tant que chacun n'a pas tenu seul,
+    # puis tous ensemble (validate --stage cores).
+    if [[ ! -e $(stage_dir cores)/validated ]]; then
+        log cores-boot "cœurs pas encore validés : masque non réarmé après ce démarrage à froid"
+        return 0
+    fi
+    [[ -r $STATE/cores-attempts ]] && att="$(cat "$STATE/cores-attempts")"
+    is_int "$att" || att=0
+    if ((att >= 2)); then
+        log cores-boot "deux réarmements sans 16 fils : abandon (bc250-tune rollback cores)"
+        return 0
+    fi
+    printf '%s\n' $((att + 1)) >"$STATE/cores-attempts"
+    if py smu.py unlock-cores >/dev/null; then
+        log cores-boot "masque réarmé ; 8 cœurs au prochain redémarrage à chaud"
+    else
+        log cores-boot "réarmement refusé"
+    fi
+}
+
+# --- ventilateur --------------------------------------------------------------
+
+fan_pwm_for() {
+    local t=$1 v
+    if ((t >= FAN_FULL_C)); then
+        v=255
+    elif ((t <= 50)); then
+        v=$FAN_PWM_MIN
+    elif ((t <= 60)); then
+        v=$((110 + (t - 50) * 3))
+    elif ((t <= 70)); then
+        v=$((140 + (t - 60) * 4))
+    else
+        v=$((180 + (t - 70) * 7))
+    fi
+    ((v < FAN_PWM_MIN)) && v=$FAN_PWM_MIN
+    ((v > 255)) && v=255
+    printf '%s' "$v"
+}
+
+# Rend à la sortie PWM son mode noté à l'application de l'étage (pilotage du BIOS).
+fan_release() {
+    local dir=${1:-$(stage_dir fan)} ch="" orig="" hw
+    [[ -r $dir/pwm-orig ]] && is_bc250 || return 0
+    { IFS= read -r ch; IFS= read -r orig; } <"$dir/pwm-orig"
+    is_int "$ch" && is_int "$orig" || return 0
+    hw="$(fan_hwmon "$ch")" || return 0
+    if printf '%s\n' "$orig" >"$hw/pwm${ch}_enable" 2>/dev/null; then
+        log ventilateur "sortie PWM $ch rendue au mode $orig"
+    else
+        warn "mode d'origine du ventilateur non rendu : redémarrez"
+    fi
+    return 0
+}
+
+cmd_fan_loop() {
+    local ch=${1:-2} iterations=0 interval=2000 i=0 hw e k t v last=-1
+    (($#)) && shift
+    while (($#)); do
+        case $1 in
+        --iterations) iterations=${2:-0}; shift ;;
+        --interval-ms) interval=${2:-2000}; shift ;;
+        *) die 2 "option inconnue : $1" ;;
+        esac
+        shift
+    done
+    [[ $ch =~ ^[1-8]$ ]] && is_int "$iterations" && is_int "$interval" && ((interval >= 50 && interval <= 5000)) || die 2 "valeurs invalides"
+    require_bc250
+    LOG_ENABLED=1
+    hw="$(fan_hwmon "$ch")" || die 5 "aucune sortie PWM $ch du pilote nct6687"
+    trap 'fan_release; exit 0' INT TERM HUP
+    printf '1\n' >"$hw/pwm${ch}_enable" || die 1 "mode manuel refusé par la sortie PWM $ch"
+    log ventilateur "courbe active sur la sortie PWM $ch"
+    while ((iterations == 0 || i < iterations)); do
+        i=$((i + 1))
+        hw_scan
+        if e="$(read_val "${SEN[gpu_edge]:-}")" && k="$(read_val "${SEN[cpu_tctl]:-}")"; then
+            ((e > k)) && t=$e || t=$k
+            v="$(fan_pwm_for $((t / 1000)))"
+            # Hystérésis à la descente : pas de pompage autour d'un seuil.
+            ((v < last && last - v < 12)) && v=$last
+        else
+            v=255
+        fi
+        if ((v != last)); then
+            printf '%s\n' "$v" >"$hw/pwm$ch" || die 1 "écriture refusée par la sortie PWM $ch"
+            last=$v
+        fi
+        sleep "$(printf '%d.%03d' $((interval / 1000)) $((interval % 1000)))"
+    done
+}
+
+usage() {
+    cat <<EOF
+bc250-tune $VERSION — réglage prudent de la carte AMD BC-250
+
+Usage : bc250-tune <commande> [options]
+
+  check                     diagnostic en lecture seule
+  plan                      ce que chaque étage changerait (rien n'est modifié)
+  apply <étage> [param]     applique un étage (confirmation demandée ; --yes pour l'automatique)
+  validate [options]        essai de stabilité surveillé, arrêt automatique
+      --stage <étage>       étage essayé (défait automatiquement en cas d'échec ou d'interruption ;
+                            gpu, govcurve, cpu et cores ne restent au démarrage qu'après 3 cycles de 240 s au moins)
+      --load none|cpu|core:N   charge (none : vous jouez pendant l'essai)
+      --cycles N --load-s S --rest-s S --idle-s S   (défaut 3 × 240 s + 60 s, repos 60 s)
+      --no-rollback         ne défait pas l'étage en cas d'échec
+  rollback [étage|--all]    défait le dernier étage, un étage précis ou tous
+  status                    étages appliqués, essais, journal
+
+Étages : ${STAGES[*]}
+  apply sensors [fan]   apply fan [sortie PWM, 2 par défaut]
+  apply gpu [2050|2100|2150|2200]   apply govcurve "<MHz>:<mV> ..." [MHz max]   apply cpu <MHz> <décalage>
+  apply vram <512|1024|4096|6144|8192>
+
+Commandes internes (services) : guard, boot-check, cpu-boot, cores-boot, fan-loop, fan-release
+Interrupteurs du noyau : bc250tune.safe (profil sûr), bc250tune.nocores
+EOF
+}
+
+main() {
+    local -a args=()
+    local a
+    for a in "$@"; do
+        case $a in
+        --yes | -y) ASSUME_YES=1 ;;
+        *) args+=("$a") ;;
+        esac
+    done
+    set -- "${args[@]}"
+    local cmd=${1:-help}
+    (($#)) && shift
+    case $cmd in
+    check) cmd_check "$@" ;;
+    plan) cmd_plan "$@" ;;
+    apply) cmd_apply "$@" ;;
+    validate) cmd_validate "$@" ;;
+    rollback) cmd_rollback "$@" ;;
+    status) cmd_status "$@" ;;
+    guard) cmd_guard "$@" ;;
+    boot-check) cmd_boot_check "$@" ;;
+    cpu-boot) cmd_cpu_boot "$@" ;;
+    cores-boot) cmd_cores_boot "$@" ;;
+    fan-loop) cmd_fan_loop "$@" ;;
+    fan-release) LOG_ENABLED=1; fan_release ;;
+    version | --version) say "bc250-tune $VERSION" ;;
+    help | --help | -h) usage ;;
+    *) usage >&2; exit 2 ;;
+    esac
+}
+
+# Sur une seule ligne : bash lit ce fichier au fur et à mesure et prendrait la suite d'une version
+# copiée par-dessus pendant l'exécution.
+main "$@"; exit
